@@ -1,0 +1,231 @@
+//! 主窗口：三段视图 + 托盘 + 定时器。
+//!
+//! 结构上只有这一层知道"有哪些页"，页面本身只拿 [`AppState`] 读信号。
+
+pub mod logs;
+pub mod settings;
+pub mod state;
+pub mod status;
+pub mod widgets;
+
+use nsh_base::theme;
+use nsh_core::element::desktop::{MenuItem, OpenChange, quit, set_quit_mode, set_tray, tray};
+use nsh_core::prelude::*;
+
+use state::{AppState, Tab};
+
+/// 根组件：托盘、每秒心跳、主窗口。
+///
+/// NSH 的桌面窗口模型里，根组件渲染在一个**隐藏的 host** 里；
+/// 看得见的窗口要用 `window().content(..)` 声明。
+/// （直接调 `main_window().show()` 是空操作：`Target::Main` 不显示。）
+#[component]
+pub fn App() -> impl IntoElement {
+    set_quit_mode(nsh_core::desktop::QuitMode::Explicit);
+
+    let st = AppState::new();
+
+    // 托盘：只放高频动作
+    {
+        let s = st.clone();
+        set_tray(
+            tray()
+                .tooltip(tooltip_text(&s))
+                .menu([
+                    MenuItem::new("立即检测").on_select({
+                        let s = st.clone();
+                        move || s.probe_now(true)
+                    }),
+                    MenuItem::new("立即应用").on_select({
+                        let s = st.clone();
+                        move || s.apply_best_now()
+                    }),
+                    MenuItem::new("暂停 1 小时").on_select({
+                        let s = st.clone();
+                        move || s.set_pause(state::pause_one_hour(crate::log::now_ms()))
+                    }),
+                    MenuItem::new("恢复").on_select({
+                        let s = st.clone();
+                        move || s.resume()
+                    }),
+                    MenuItem::separator(),
+                    MenuItem::new("打开窗口").on_select({
+                        let s = st.clone();
+                        move || s.win_open.set(true)
+                    }),
+                    MenuItem::new("打开 hosts").on_select(|| {
+                        let root = std::env::var_os("SystemRoot")
+                            .unwrap_or_else(|| "C:\\Windows".into());
+                        let _ = open_path(
+                            std::path::PathBuf::from(root)
+                                .join("System32")
+                                .join("drivers")
+                                .join("etc")
+                                .join("hosts"),
+                        );
+                    }),
+                    MenuItem::separator(),
+                    MenuItem::new("退出").on_select(|| quit()),
+                ]),
+        );
+    }
+
+    // 每秒心跳：倒计时、到点自动检测、暂停到期恢复
+    {
+        let s = st.clone();
+        set_interval(std::time::Duration::from_secs(1), move || s.tick());
+    }
+
+    // 启动 5 秒后跑第一轮（等窗口先画出来）
+    {
+        let s = st.clone();
+        set_timeout(std::time::Duration::from_secs(5), move || {
+            s.log(
+                crate::log::Level::Info,
+                crate::log::Action::System,
+                "启动后首次检测",
+            );
+            s.probe_now(true);
+        });
+    }
+
+    // 主窗口：关掉只是隐藏，应用继续在托盘里跑
+    {
+        let s_open = st.clone();
+        let s_change = st.clone();
+        let s_content = st.clone();
+        nsh_core::element::desktop::window()
+            .id("main")
+            .title("opencode-fastip")
+            .default_size(nsh_core::geometry::size(px(440.0), px(520.0)))
+            .open(move || s_open.win_open.get())
+            .on_open_change(move |e: &OpenChange| {
+                if !e.open {
+                    s_change.win_open.set(false);
+                }
+            })
+            .content(move || root(s_content.clone()))
+    }
+}
+
+fn root(st: AppState) -> View {
+    let t = theme();
+    view()
+        .w_full()
+        .h_full()
+        .flex_col()
+        .bg(t.background)
+        .child(tab_bar(st.clone()))
+        .child(
+            view()
+                .w_full()
+                .flex_1()
+                .child(when(
+                    {
+                        let s = st.clone();
+                        move || s.tab.get() == Tab::Status
+                    },
+                    {
+                        let s = st.clone();
+                        move || status::page(s.clone())
+                    },
+                ))
+                .child(when(
+                    {
+                        let s = st.clone();
+                        move || s.tab.get() == Tab::Settings
+                    },
+                    {
+                        let s = st.clone();
+                        move || settings::page(s.clone())
+                    },
+                ))
+                .child(when(
+                    {
+                        let s = st.clone();
+                        move || s.tab.get() == Tab::Logs
+                    },
+                    {
+                        let s = st.clone();
+                        move || logs::page(s.clone())
+                    },
+                )),
+        )
+        .child(status::footer(st))
+}
+
+/// 顶部三段切换。
+fn tab_bar(st: AppState) -> View {
+    let t = theme();
+    let (border, primary, primary_fg, fg, card) = (
+        t.border,
+        t.primary,
+        t.primary_foreground,
+        t.foreground,
+        t.card,
+    );
+    view()
+        .w_full()
+        .px(px(16.0))
+        .py(px(10.0))
+        .child(
+            view()
+                .flex_row()
+                .w_full()
+                .gap(px(4.0))
+                .children(Tab::ALL.map(|tab| {
+                    let s = st.clone();
+                    let active = {
+                        let s2 = st.clone();
+                        move || s2.tab.get() == tab
+                    };
+                    let a2 = active.clone();
+                    let a3 = active;
+                    nsh_base::button()
+                        .flex_1()
+                        .py(px(6.0))
+                        .items_center()
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(border)
+                        .bg(move || if a2() { primary } else { card })
+                        .child(
+                            text(tab.label()).text_size(px(13.0)).text_color(
+                                move || {
+                                    if a3() {
+                                        primary_fg
+                                    } else {
+                                        fg
+                                    }
+                                },
+                            ),
+                        )
+                        .on_press(move || s.tab.set(tab))
+                })),
+        )
+        .border_b_1()
+        .border_color(border)
+}
+
+/// 调试用最小根组件（`OF_MINIMAL=1`），用于隔离窗口问题。
+#[component]
+pub fn MinimalApp() -> impl IntoElement {
+    view()
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .child(text("minimal").text_size(px(20.0)))
+}
+
+fn tooltip_text(st: &AppState) -> String {
+    match st.current.get() {
+        Some(c) => format!(
+            "{} → {} {}",
+            st.config.get().probe_domain,
+            c.colo_label(),
+            c.tls_label()
+        ),
+        None => "opencode-fastip · 未绑定".to_string(),
+    }
+}

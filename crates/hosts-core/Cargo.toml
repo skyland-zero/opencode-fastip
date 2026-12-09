@@ -1,0 +1,12 @@
+[package]
+name = "hosts-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "hosts 文件的自有块解析与合并。纯逻辑，不依赖 nsh。"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

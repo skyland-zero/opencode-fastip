@@ -1,0 +1,7 @@
+# 源码统一用 LF，脚本在 Windows 上仍能正常执行
+* text=auto
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.ps1 text eol=crlf
