@@ -48,6 +48,10 @@ fn main() -> impl std::process::Termination {
                 title: "opencode-fastip".to_owned(),
                 #[cfg(any(target_os = "linux", target_os = "windows"))]
                 app_id: "com.skyland.opencodefastip".to_owned(),
+                // 登录项（开机自启）：只有打包后的独立应用才有，
+                // `cargo run` 下读恒为 false、写返回 Unavailable。
+                #[cfg(target_os = "windows")]
+                login_item: true,
                 size: (440, 620),
                 ..Default::default()
             },
@@ -59,6 +63,9 @@ fn main() -> impl std::process::Termination {
             title: "opencode-fastip".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "com.skyland.opencodefastip".to_owned(),
+            // 登录项（开机自启）：只有打包后的独立应用才有。
+            #[cfg(target_os = "windows")]
+            login_item: true,
             size: (440, 620),
             ..Default::default()
         },

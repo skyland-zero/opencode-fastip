@@ -199,6 +199,36 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 删掉 `dir` 里早于 `keep_days` 天的导出日志（`export-<ms>.log`）。
+///
+/// 只碰自己导出的文件，不认识的名字原样保留。返回删掉的个数；
+/// 目录不存在时返回 0。
+pub fn prune_exports(dir: &std::path::Path, keep_days: u32, now_ms: u64) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let cutoff = now_ms.saturating_sub(keep_days as u64 * 86_400_000);
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(ts) = name
+            .strip_prefix("export-")
+            .and_then(|s| s.strip_suffix(".log"))
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if ts < cutoff && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Unix 毫秒 → 本地 `HH:MM:SS`。
 pub fn clock_hms(ts_ms: u64) -> String {
     let (h, m, s) = local_hms(ts_ms);
@@ -321,6 +351,35 @@ mod tests {
         let s = l.format();
         assert!(s.contains("error"));
         assert!(s.contains("提权任务未响应"));
+    }
+
+    #[test]
+    fn prune_keeps_recent_exports_and_foreign_files() {
+        let dir = std::env::temp_dir().join(format!("of-prune-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000_000u64;
+        let day = 86_400_000u64;
+        let write = |name: &str| std::fs::write(dir.join(name), "x").unwrap();
+        write(&format!("export-{}.log", now - 9 * day)); // 9 天前：删
+        write(&format!("export-{}.log", now - 2 * day)); // 2 天前：留
+        write("notes.txt"); // 不是导出文件：留
+        write("export-bad.log"); // 时间戳解析不了：留
+
+        let removed = prune_exports(&dir, 7, now).unwrap();
+        assert_eq!(removed, 1);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left.len(), 3);
+        assert!(left.contains(&"notes.txt".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_missing_dir_is_zero() {
+        let dir = std::env::temp_dir().join("of-prune-does-not-exist");
+        assert_eq!(prune_exports(&dir, 7, 1).unwrap(), 0);
     }
 
     #[test]

@@ -76,6 +76,14 @@ pub fn App() -> impl IntoElement {
         set_interval(std::time::Duration::from_secs(1), move || s.tick());
     }
 
+    // 启动后跟系统对一次登录项状态（只读，不改系统）
+    {
+        let s = st.clone();
+        set_timeout(std::time::Duration::from_secs(1), move || {
+            s.sync_launch_at_login();
+        });
+    }
+
     // 启动 5 秒后跑第一轮（等窗口先画出来）
     {
         let s = st.clone();

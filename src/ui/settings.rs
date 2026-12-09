@@ -380,15 +380,8 @@ fn system_section(st: AppState) -> View {
                         move || s2.config.get().launch_at_login
                     };
                     w::switch_pill(on, move || {
-                        let mut cfg = s_login.config.get();
-                        cfg.launch_at_login = !cfg.launch_at_login;
-                        let value = cfg.launch_at_login;
-                        s_login.save_config(cfg);
-                        s_login.log(
-                            crate::log::Level::Info,
-                            crate::log::Action::Config,
-                            format!("开机自启 → {}", if value { "开" } else { "关" }),
-                        );
+                        let value = !s_login.config.get().launch_at_login;
+                        s_login.set_launch_at_login(value);
                     })
                 }),
         )

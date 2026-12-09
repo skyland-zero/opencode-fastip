@@ -64,7 +64,7 @@ cargo run
 cargo run --bin nsh-app-opencode-fastip
 
 # 4. 测试
-cargo test                     # 104 单测 + 4 端到端
+cargo test                     # 106 单测 + 4 端到端
 cargo test --test live_probe -- --ignored --nocapture   # 真实网络（会打 Cloudflare）
 
 # 4. helper 自测（不碰真 hosts）
@@ -76,8 +76,11 @@ Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolic
 # 6. 真实链路验证（会真的改 hosts）
 cargo test --test real_chain -- --ignored --nocapture
 
-# 7. 打包
+# 7. 打包（出 zip；装了 Inno Setup 6 后同时出安装包）
 nsh package --target windows
+
+# Inno Setup 不在 PATH 里时，打包前先临时加进去：
+#   export PATH="$LOCALAPPDATA/Programs/Inno Setup 6:$PATH"
 ```
 
 ### 前置条件
@@ -98,10 +101,10 @@ nsh package --target windows
 | M2 决策 + 配置 | ✅ 完成（[M2-RESULTS](docs/M2-RESULTS.md)） |
 | M3 提权落盘 | ✅ 完成（[M3-RESULTS](docs/M3-RESULTS.md)）计划任务已注册，真机验证通过 |
 | M4 UI 三页 + 托盘 | ✅ 完成（[M4-RESULTS](docs/M4-RESULTS.md)）真机截图验证 |
-| M5 自启 + 定时 + 日志 | 🟡 定时与日志已做；开机自启待接 `set_launch_at_login` |
-| M6 打包 | ⬜ |
+| M5 自启 + 定时 + 日志 | ✅ 定时、日志裁剪、开机自启（接系统登录项，仅打包产物生效） |
+| M6 打包 | 🟡 `nsh package --target windows` 出目录 + zip；安装包需本机装 Inno Setup 6
 
-测试：**104 单测 + 4 端到端 + 2 真实链路 + 5 真实网络（后两者默认忽略）**。
+测试：**106 单测 + 4 端到端 + 2 真实链路 + 5 真实网络（后两者默认忽略）**。
 
 ## 排障
 

@@ -328,6 +328,13 @@ impl AppState {
                 format!("启动 · 配置 {}", Config::path().display()),
             );
         }
+        // 按保留天数裁剪导出的日志
+        let log_dir = Config::data_dir().join("logs");
+        match crate::log::prune_exports(&log_dir, cfg.log_keep_days, crate::log::now_ms()) {
+            Ok(0) => {}
+            Ok(n) => s.log(Level::Info, Action::System, format!("清理旧日志 {n} 个")),
+            Err(e) => s.log(Level::Skip, Action::System, format!("清理旧日志失败: {e}")),
+        }
         if !s.task_ready.get() {
             s.log(
                 Level::Skip,
@@ -396,6 +403,59 @@ impl AppState {
             .set(cfg.interval_minutes.saturating_mul(60).max(60));
         self.config.set(cfg);
         self.log(Level::Info, Action::Config, "配置已保存");
+    }
+
+    // ------------------------------------------------------------ 自启
+
+    /// 读系统的登录项状态，以系统为准同步到配置。
+    ///
+    /// 只读不改系统：按 nsh 的约定，用户在系统设置里改过的状态要保留，
+    /// 应用不能每次启动都按自己的配置回写。
+    pub fn sync_launch_at_login(&self) {
+        let st = self.handle();
+        spawn(async move {
+            let system = nsh_core::element::desktop::launch_at_login().await;
+            let cfg_value = st.config.get().launch_at_login;
+            if system == cfg_value {
+                return;
+            }
+            let mut cfg = st.config.get();
+            cfg.launch_at_login = system;
+            st.save_config(cfg);
+            st.log(
+                Level::Info,
+                Action::System,
+                format!(
+                    "开机自启以系统为准 → {}",
+                    if system { "开" } else { "关" }
+                ),
+            );
+        });
+    }
+
+    /// 用户拨动开关：写系统登录项（失败时回滚配置并记录原因）。
+    pub fn set_launch_at_login(&self, enabled: bool) {
+        let mut cfg = self.config.get();
+        cfg.launch_at_login = enabled;
+        self.save_config(cfg);
+
+        let st = self.handle();
+        spawn(async move {
+            match nsh_core::element::desktop::set_launch_at_login(enabled).await {
+                Ok(()) => st.log(
+                    Level::Info,
+                    Action::System,
+                    format!("开机自启 → {}", if enabled { "开" } else { "关" }),
+                ),
+                Err(e) => {
+                    // 系统拒绝：配置回到系统的真实状态
+                    let mut cfg = st.config.get();
+                    cfg.launch_at_login = !enabled;
+                    st.save_config(cfg);
+                    st.log(Level::Skip, Action::System, format!("开机自启未生效: {e}"));
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------ 暂停

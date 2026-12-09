@@ -142,9 +142,10 @@ cargo test --test live_probe -- --ignored     5（真的打 Cloudflare）
 
 | 项 | 说明 |
 |---|---|
-| 自启 | 设置页开关只写配置；真正调 `set_launch_at_login` 待 M5 |
 | 阈值滑块 | 现在是只读展示，改值走 `config.json` |
 | 机房拖拽排序 | 只有 ↑↓，拖动待做（`PanGesture` 可用） |
 | 最近切换历史 | 现在只显示上一轮摘要，没有持久化历史 |
 | 托盘左键小卡 | 未做，只有右键菜单 |
-| 打包 | 需 Inno Setup 6 |
+| 安装包 | `.nsh\out\opencode-fastip.iss` 已生成；需 Inno Setup 6 才能出 installer |
+
+M5 已完成的部分：定时检测、日志按 `log_keep_days` 裁剪、开机自启（`set_launch_at_login`，仅打包产物生效）。
