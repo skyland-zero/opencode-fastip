@@ -25,6 +25,9 @@ pub fn App() -> impl IntoElement {
 
     let st = AppState::new();
 
+    // 本地网关（gateway.json 里 enabled 且有 upstream_key 才真正启动）
+    crate::gateway::start_default();
+
     // 托盘：只放高频动作
     {
         let s = st.clone();

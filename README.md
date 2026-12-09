@@ -106,6 +106,41 @@ nsh package --target windows
 
 测试：**106 单测 + 4 端到端 + 2 真实链路 + 5 真实网络（后两者默认忽略）**。
 
+## 网关（给 OpenCode Go 订阅做路由组）
+
+随托盘应用一起启动（没有单独的可执行文件），对客户端提供 OpenAI 兼容接口：
+`/v1/models`、`/v1/chat/completions`（含流式）。配置在
+`%LOCALAPPDATA%\opencode-fastip\gateway.json`：
+
+```json
+{
+  "enabled": true,
+  "listen": "127.0.0.1:8787",
+  "api_key": "",
+  "upstream_base": "https://opencode.ai/zen/go/v1",
+  "upstream_key": "oc_sk_...",
+  "proxy": {
+    "url": "http://127.0.0.1:7892",
+    "limited_regions": "auto",
+    "models": {}
+  },
+  "groups": [
+    { "id": "free", "name": "Auto Free", "members": ["free:*"], "routing": "free-cheap", "stays": "session" },
+    { "id": "deepseek", "name": "DeepSeek", "members": ["*deepseek*"], "routing": "cheap", "stays": "session" }
+  ]
+}
+```
+
+- **区域受限模型自动走代理**：上游 `/v1/models` 里 `go.limited_regions` 为真的模型
+  （目前是 muse-spark、muse-ember、subq-savant、beam-contributor、jev 等）在 `limited_regions=auto`
+  下走 `proxy.url`；其它直连。也可用 `proxy.models` 按模型或 `group/<id>` 覆盖成 `proxy` / `direct`。
+- **组**：`members` 可以是模型 id、glob（`*deepseek*`）或免费规则（`free:*`），
+  模式每次按当前目录展开，上游新增的模型自动进来。
+- **选路**：`order`、`free`、`free-cheap`、`expiring`、`cheap`、`rotate`、`weight`、`manual` 已实现；
+  `smart`/`fast` 暂按 `order`。首选不可用（429/5xx/403）时自动换下一个成员。
+- 客户端（opencode）把 provider 的 `baseURL` 指向 `http://127.0.0.1:8787/v1`，
+  模型填 `group/free`、`group/deepseek` 或上游模型 id。
+
 ## 排障
 
 需要手工核对某段 IP 的落地机房时，用会话中留下的扫描脚本：

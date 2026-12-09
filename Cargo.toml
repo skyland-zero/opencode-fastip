@@ -11,11 +11,19 @@ members = ["crates/hosts-core"]
 nsh-core = "0.9.0"
 nsh-base = "0.9.0"
 env_logger = "0.11"
+log = "0.4"
 
 hosts-core = { path = "crates/hosts-core" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# 网关：本地 OpenAI 兼容服务 + 上游 OpenCode Go
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+axum = "0.8"
+futures-util = "0.3"
+bytes = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-manual-roots-no-provider"] }
 
 # TLS 精测：ring 后端（不引 aws-lc-rs，免 cmake/nasm）
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -34,3 +42,6 @@ nsh-platform-windows = { version = "0.9.0", default-features = false, features =
 [[bin]]
 name = "apply-hosts"
 path = "src/bin/apply-hosts.rs"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

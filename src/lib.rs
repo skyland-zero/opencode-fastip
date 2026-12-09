@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod decide;
+pub mod gateway;
 pub mod hosts;
 pub mod log;
 pub mod net;
