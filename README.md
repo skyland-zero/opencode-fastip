@@ -68,7 +68,7 @@ cargo run
 cargo run --bin nsh-app-opencode-fastip
 
 # 4. 测试
-cargo test                     # 106 单测 + 4 端到端
+cargo test                     # 252 单测 + 4 端到端
 cargo test --test live_probe -- --ignored --nocapture   # 真实网络（会打 Cloudflare）
 
 # 4. helper 自测（不碰真 hosts）
@@ -98,6 +98,30 @@ cargo test --test real_chain -- --ignored --nocapture
 | nsh 0.9.0 | `%LOCALAPPDATA%\nsh\bin\nsh.exe` |
 | Rust 工具链 | rustup + MSVC 生成工具（Desktop development with C++） |
 | 磁盘 | `target/` 约 2–4 GB |
+
+## 发布
+
+推 `v*` tag 会触发 `.github/workflows/release.yml`，在 `windows-latest` 上构建
+安装包和便携 zip，并创建 GitHub Release：
+
+```powershell
+# 先保证 Cargo.toml 与 nsh.json 的 version 一致
+git tag -a v0.2.0 -m "opencode-fastip 0.2.0"
+git push origin v0.2.0
+```
+
+也可以手动触发：`gh workflow run Release --ref v0.2.0`。
+
+私有仓库的 GitHub Actions 需要可用额度；额度不足时，用本地构建 + 手动发布：
+
+```powershell
+.\scripts\package.ps1
+gh release create v0.2.0 `
+  .nsh\out\opencode-fastip-setup.exe `
+  .nsh\out\opencode-fastip.zip `
+  .nsh\out\SHA256SUMS.txt `
+  --title "opencode-fastip v0.2.0" --generate-notes
+```
 
 ## 项目状态
 

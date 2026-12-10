@@ -95,3 +95,15 @@ if ($iscc) {
     Write-Host '未找到 ISCC.exe；.iss 已生成，安装 Inno Setup 6 后手动编译：' -ForegroundColor Yellow
     Write-Host "  ISCC.exe `"$iss`""
 }
+
+$sums = @(
+    (Join-Path $root '.nsh\out\opencode-fastip-setup.exe'),
+    (Join-Path $root '.nsh\out\opencode-fastip.zip')
+) | Where-Object { Test-Path $_ } | ForEach-Object {
+    $hash = (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower()
+    "$hash  $(Split-Path $_ -Leaf)"
+}
+if ($sums) {
+    $sums | Set-Content (Join-Path $root '.nsh\out\SHA256SUMS.txt') -Encoding ascii
+    Write-Host 'SHA256SUMS.txt written'
+}
