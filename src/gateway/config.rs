@@ -254,6 +254,21 @@ pub fn mask_key(key: &str) -> String {
     format!("••••{tail}")
 }
 
+/// 代理地址的展示形式：URL 里嵌的账号密码不显示。
+pub fn mask_proxy(url: &str) -> String {
+    let u = url.trim();
+    if u.is_empty() {
+        return "未配置".to_string();
+    }
+    match u.split_once("://") {
+        Some((scheme, rest)) => {
+            let host = rest.rsplit('@').next().unwrap_or(rest);
+            format!("{scheme}://{host}")
+        }
+        None => u.rsplit('@').next().unwrap_or(u).to_string(),
+    }
+}
+
 /// 开箱即用的两个组：免费池与 DeepSeek。
 pub fn default_groups() -> Vec<GroupConfig> {
     vec![
@@ -434,6 +449,16 @@ mod tests {
         assert_eq!(mask_key("   "), "未填写");
         assert_eq!(mask_key("oc_sk_1234567890ab"), "••••90ab");
         assert_eq!(mask_key("abc"), "••••abc");
+    }
+
+    #[test]
+    fn mask_proxy_hides_credentials() {
+        assert_eq!(mask_proxy(""), "未配置");
+        assert_eq!(mask_proxy("http://127.0.0.1:7892"), "http://127.0.0.1:7892");
+        assert_eq!(
+            mask_proxy("socks5h://user:secret@frp.example.com:53833"),
+            "socks5h://frp.example.com:53833"
+        );
     }
 
     #[test]

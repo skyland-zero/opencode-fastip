@@ -2,8 +2,10 @@
 //!
 //! 结构上只有这一层知道"有哪些页"，页面本身只拿 [`AppState`] 读信号。
 
+pub mod gateway;
 pub mod logs;
 pub mod motion;
+pub mod overview;
 pub mod settings;
 pub mod state;
 pub mod status;
@@ -145,9 +147,11 @@ fn root(st: AppState) -> View {
             view()
                 .w_full()
                 .flex_1()
-                .child(page_body(st.clone(), Tab::Status, status::page))
-                .child(page_body(st.clone(), Tab::Settings, settings::page))
-                .child(page_body(st.clone(), Tab::Logs, logs::page)),
+                .child(page_body(st.clone(), Tab::Overview, overview::page))
+                .child(page_body(st.clone(), Tab::Ip, status::page))
+                .child(page_body(st.clone(), Tab::Gateway, gateway::page))
+                .child(page_body(st.clone(), Tab::Logs, logs::page))
+                .child(page_body(st.clone(), Tab::Settings, settings::page)),
         )
         .child(status::footer(st))
 }

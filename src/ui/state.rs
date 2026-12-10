@@ -20,16 +20,24 @@ pub const LOG_CAP: usize = 500;
 
 // ---------------------------------------------------------------- 视图枚举
 
-/// 三段视图。
+/// 顶部导航的五段视图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Status,
-    Settings,
+    Overview,
+    Ip,
+    Gateway,
     Logs,
+    Settings,
 }
 
 impl Tab {
-    pub const ALL: [Self; 3] = [Self::Status, Self::Settings, Self::Logs];
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Ip,
+        Self::Gateway,
+        Self::Logs,
+        Self::Settings,
+    ];
 
     /// 在 [`Self::ALL`] 里的序号（切页方向用）。
     pub fn index(self) -> usize {
@@ -41,9 +49,11 @@ impl Tab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Status => "状态",
-            Self::Settings => "设置",
+            Self::Overview => "概览",
+            Self::Ip => "优选",
+            Self::Gateway => "网关",
             Self::Logs => "日志",
+            Self::Settings => "设置",
         }
     }
 }
@@ -296,10 +306,15 @@ pub struct AppState {
     pub breath: AnimatedValue,
     /// 页面滑入的水平位移（pt），切换后归零。
     pub page_slide: AnimatedValue,
+    /// 概览路由动画的进度（0..1 循环）。
+    pub route_t: AnimatedValue,
+    /// 路由画布尺寸（`on_layout` 写入，绘制时读）。
+    pub route_canvas: Signal<(f32, f32)>,
     buf: Stored<LogBuffer>,
     next_probe_at: Stored<u64>,
     consecutive_bad: Stored<u32>,
     breathing: Stored<bool>,
+    route_running: Stored<bool>,
 }
 
 impl AppState {
@@ -317,7 +332,7 @@ impl AppState {
         });
 
         let s = Self {
-            tab: signal(Tab::Status),
+            tab: signal(Tab::Overview),
             phase: signal(Phase::Idle),
             current: signal(current),
             candidates: signal(Vec::new()),
@@ -336,10 +351,13 @@ impl AppState {
             advanced_open: signal(false),
             breath: animated_value(1.0),
             page_slide: animated_value(0.0),
+            route_t: animated_value(0.0),
+            route_canvas: signal((0.0, 0.0)),
             buf: stored(LogBuffer::new(LOG_CAP)),
             next_probe_at: stored(crate::log::now_ms() + 5_000),
             consecutive_bad: stored(0),
             breathing: stored(false),
+            route_running: stored(false),
         };
 
         if created {
@@ -372,6 +390,7 @@ impl AppState {
                 format!("hosts 当前绑定 {}", c.ip),
             );
         }
+        s.sync_route_anim();
         s
     }
 
@@ -391,6 +410,25 @@ impl AppState {
             animate_layout(super::motion::list_animation());
         }
         self.logs.set(next);
+    }
+
+    /// 概览路由动画：只在概览页且允许动效时循环。
+    pub fn sync_route_anim(&self) {
+        let should = self.animates() && self.tab.get() == Tab::Overview;
+        self.route_running.with(|running| {
+            if should && !*running {
+                *running = true;
+                let mut timing = KeyframeTiming::new(1_800.0);
+                timing.iterations = None;
+                timing.easing = Easing::Linear;
+                self.route_t
+                    .keyframes([Keyframe::new(0.0), Keyframe::new(1.0)], timing);
+            } else if !should && *running {
+                *running = false;
+                self.route_t.stop();
+                self.route_t.set(0.0);
+            }
+        });
     }
 
     pub fn clear_logs(&self) {
@@ -456,6 +494,7 @@ impl AppState {
             animate_layout(super::motion::page_animation());
         }
         self.tab.set(tab);
+        self.sync_route_anim();
     }
 
     // ------------------------------------------------------------ 网关
@@ -601,7 +640,7 @@ impl AppState {
                 .unwrap_or_default();
 
             st.summary.set(Some(Summary::from_report(&report)));
-            if st.animates() && st.tab.get() == Tab::Status {
+            if st.animates() && st.tab.get() == Tab::Ip {
                 animate_layout(super::motion::list_animation());
             }
             st.candidates.set(report.samples.clone());
@@ -1060,6 +1099,6 @@ mod tests {
     #[test]
     fn tab_labels() {
         let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, vec!["状态", "设置", "日志"]);
+        assert_eq!(labels, vec!["概览", "优选", "网关", "日志", "设置"]);
     }
 }
