@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$url      = 'https://ghfast.top/https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-windows-x86_64.zip'
+$url      = if ($env:NSH_DOWNLOAD_URL) { $env:NSH_DOWNLOAD_URL } else { 'https://ghfast.top/https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-windows-x86_64.zip' }
 $expected = '2fded0e8d9634a81e4d9cabba297a7e1a17786664f318eb19851c873e856a8c4'
 $total    = 136124880
 $chunks   = 16

@@ -112,7 +112,7 @@ cargo test --test real_chain -- --ignored --nocapture
 | M5 自启 + 定时 + 日志 | ✅ 定时、日志裁剪、开机自启（接系统登录项，仅打包产物生效） |
 | M6 打包 | 🟡 `nsh package --target windows` 出目录 + zip；安装包需本机装 Inno Setup 6
 
-测试：**251 单测 + 4 端到端 + 8 需真实环境（默认忽略）**。精测已改为多轮 HTTP TTFB / 抖动 / EMA 评分（见 [D25](docs/DECISIONS.md#d25--精测从-tls-排序升级为多轮-http-ttfb--抖动--ema)）。
+测试：**252 单测 + 4 端到端 + 8 需真实环境（默认忽略）**。精测已改为多轮 HTTP TTFB / 抖动 / EMA 评分（见 [D25](docs/DECISIONS.md#d25--精测从-tls-排序升级为多轮-http-ttfb--抖动--ema)）。
 
 ## 网关（给 OpenCode Go 订阅做路由组）
 
