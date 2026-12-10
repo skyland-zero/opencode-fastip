@@ -464,10 +464,12 @@ fn gateway_section(st: AppState) -> View {
     let animate = st.animates();
     let s = st.clone();
     let s_base = st.clone();
+    let s_provider = st.clone();
+    let s_url = st.clone();
     let s_key = st.clone();
     let s_on = st.clone();
     w::card()
-        .child(w::section("网关（OpenCode Go 上游）"))
+        .child(w::section("网关（本地供应商）"))
         .child(
             view()
                 .flex_row()
@@ -477,7 +479,24 @@ fn gateway_section(st: AppState) -> View {
                 .child(
                     view()
                         .gap(px(2.0))
-                        .child(text("供应商").text_size(px(13.0)))
+                        .child(text("客户端供应商").text_size(px(13.0)))
+                        .child(w::footnote("agent 里的模型写作 供应商/组")),
+                )
+                .child(w::badge(
+                    move || s_provider.gateway.get().provider.clone(),
+                    w::accent(),
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    view()
+                        .gap(px(2.0))
+                        .child(text("上游").text_size(px(13.0)))
                         .child(w::footnote(move || s_base.gateway.get().upstream_base.clone())),
                 )
                 .child(w::badge("OpenCode Go", w::accent())),
@@ -544,7 +563,12 @@ fn gateway_section(st: AppState) -> View {
                 }),
         )
         .child(w::kv("监听地址", move || s.gateway.get().listen))
-        .child(w::kv("配置文件", || GatewayConfig::path().display().to_string()))
+        .child(w::kv("接口地址", move || {
+            format!("http://{}/v1", s_url.gateway.get().listen)
+        }))
+        .child(w::footnote(|| {
+            format!("配置文件 {}", GatewayConfig::path().display())
+        }))
         .child(w::footnote(
             "代理 proxy.url 仍在 gateway.json 里手填；网关已在运行时，改动需重启应用生效",
         ))

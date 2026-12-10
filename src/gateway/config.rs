@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 
 /// 默认上游（OpenCode Go 的 OpenAI 兼容入口）。
 pub const DEFAULT_UPSTREAM: &str = "https://opencode.ai/zen/go/v1";
+/// 默认客户端供应商名（agent 里模型写作 `laputa/<组>`）。
+pub const DEFAULT_PROVIDER: &str = "laputa";
 /// 默认监听地址（只开本机）。
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
 
@@ -210,6 +212,8 @@ pub struct GatewayConfig {
     pub upstream_base: String,
     /// 上游订阅 key（`oc_sk_...`）。
     pub upstream_key: String,
+    /// 客户端（agent）里的供应商名：模型写作 `provider/group`。
+    pub provider: String,
     /// 代理。
     pub proxy: ProxyConfig,
     /// 路由组。
@@ -228,6 +232,7 @@ impl Default for GatewayConfig {
             api_key: String::new(),
             upstream_base: DEFAULT_UPSTREAM.to_string(),
             upstream_key: String::new(),
+            provider: DEFAULT_PROVIDER.to_string(),
             proxy: ProxyConfig::default(),
             groups: default_groups(),
             catalog_refresh_minutes: 30,
@@ -315,6 +320,11 @@ impl GatewayConfig {
             self.upstream_base = DEFAULT_UPSTREAM.to_string();
             fixed.push("upstream_base");
         }
+        self.provider = GroupConfig::slug(&self.provider);
+        if self.provider.is_empty() {
+            self.provider = DEFAULT_PROVIDER.to_string();
+            fixed.push("provider");
+        }
         if self.catalog_refresh_minutes < 1 {
             self.catalog_refresh_minutes = 30;
             fixed.push("catalog_refresh_minutes");
@@ -353,6 +363,7 @@ mod tests {
         let c = GatewayConfig::default();
         assert_eq!(c.listen, "127.0.0.1:8787");
         assert!(c.upstream_base.contains("opencode.ai"));
+        assert_eq!(c.provider, "laputa");
         let ids: Vec<_> = c.groups.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(ids, ["free", "deepseek"]);
         assert_eq!(c.groups[0].members, ["free:*"]);

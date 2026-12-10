@@ -117,6 +117,7 @@ nsh package --target windows
   "enabled": true,
   "listen": "127.0.0.1:8787",
   "api_key": "",
+  "provider": "laputa",
   "upstream_base": "https://opencode.ai/zen/go/v1",
   "upstream_key": "oc_sk_...",
   "proxy": {
@@ -139,7 +140,7 @@ nsh package --target windows
 - **选路**：`order`、`free`、`free-cheap`、`expiring`、`cheap`、`rotate`、`weight`、`manual` 已实现；
   `smart`/`fast` 暂按 `order`。首选不可用（429/5xx/403）时自动换下一个成员。
 - 客户端（opencode）把 provider 的 `baseURL` 指向 `http://127.0.0.1:8787/v1`，
-  模型填 `group/free`、`group/deepseek` 或上游模型 id。
+  provider id 用 `provider` 字段的值（默认 `laputa`），模型填 `laputa/free`、`laputa/deepseek` 或上游模型 id。
 
 ## 排障
 
