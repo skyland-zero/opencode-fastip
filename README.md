@@ -122,7 +122,7 @@ nsh package --target windows --icon assets/icon.png
   "api_key": "",
   "provider": "laputa",
   "protocol_priority": ["chat-completions", "responses", "messages"],
-  "upstream_base": "https://opencode.ai/zen/go/v1",
+  "upstream_base": "https://opencode.ai/inference/go/v1",
   "upstream_key": "oc_sk_...",
   "proxy": {
     "url": "http://127.0.0.1:7892",

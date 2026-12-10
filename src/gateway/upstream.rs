@@ -41,7 +41,7 @@ impl From<reqwest::Error> for UpstreamError {
 /// 一个上游入口（OpenCode Go）。
 #[derive(Clone)]
 pub struct Upstream {
-    /// OpenAI 兼容入口，如 `https://opencode.ai/zen/go/v1`。
+    /// OpenAI 兼容入口，如 `https://opencode.ai/inference/go/v1`。
     pub base: String,
     /// 订阅 key。
     pub key: String,

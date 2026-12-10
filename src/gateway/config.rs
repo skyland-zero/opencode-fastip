@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 /// 默认上游（OpenCode Go 的 OpenAI 兼容入口）。
-pub const DEFAULT_UPSTREAM: &str = "https://opencode.ai/zen/go/v1";
+pub const DEFAULT_UPSTREAM: &str = "https://opencode.ai/inference/go/v1";
 /// 默认客户端供应商名（agent 里模型写作 `laputa/<组>`）。
 pub const DEFAULT_PROVIDER: &str = "laputa";
 /// 默认监听地址（只开本机）。

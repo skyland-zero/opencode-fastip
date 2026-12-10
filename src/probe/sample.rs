@@ -23,7 +23,7 @@ pub struct Sample {
     pub exit_ip: Option<String>,
     /// 参与聚合的有效样本数。
     pub samples: u8,
-    /// 前 5 名 `/zen/go/v1/models` 的 TTFB 中位数（未测为 None）。
+    /// 前 5 名 `/inference/go/v1/models` 的 TTFB 中位数（未测为 None）。
     pub api_ms: Option<u32>,
     /// 前 5 名免费模型 chat 的首字节（未测为 None）。
     pub chat_ms: Option<u32>,

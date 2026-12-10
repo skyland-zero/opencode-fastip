@@ -62,7 +62,7 @@ pub enum ProgressStage {
     Coarse,
     /// TLS + trace 精测。
     Fine,
-    /// 前 N 名的 `/zen/go/v1/models` 探测。
+    /// 前 N 名的 `/inference/go/v1/models` 探测。
     ApiModels,
     /// 最终 IP 的免费模型 chat 校验。
     ApiChat,
@@ -110,7 +110,7 @@ impl Progress {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiResult {
     pub ip: String,
-    /// `/zen/go/v1/models` 的 TTFB 中位数（毫秒）。
+    /// `/inference/go/v1/models` 的 TTFB 中位数（毫秒）。
     pub models_ms: Option<u32>,
     pub models_status: Option<u16>,
     /// 免费模型 chat 的首字节（毫秒）。
@@ -380,7 +380,7 @@ pub fn run_with_progress(
                 for _ in 0..api_rounds {
                     let req = HttpRequest {
                         method: "GET".into(),
-                        path: "/zen/go/v1/models".into(),
+                        path: "/inference/go/v1/models".into(),
                         headers: vec![("Authorization".into(), format!("Bearer {key}"))],
                         body: String::new(),
                     };
@@ -448,7 +448,7 @@ pub fn run_with_progress(
             .to_string();
             let req = HttpRequest {
                 method: "POST".into(),
-                path: "/zen/go/v1/chat/completions".into(),
+                path: "/inference/go/openai/v1/chat/completions".into(),
                 headers: vec![
                     ("Authorization".into(), format!("Bearer {chat_key}")),
                     ("Content-Type".into(), "application/json".into()),

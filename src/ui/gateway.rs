@@ -69,7 +69,7 @@ fn gateway_group(st: AppState) -> View {
                     st.clone(),
                     "上游地址",
                     "OpenAI 兼容入口，通常以 /v1 结尾",
-                    "https://opencode.ai/zen/go/v1",
+                    "https://opencode.ai/inference/go/v1",
                     |c| c.upstream_base.clone(),
                     |cfg, v| cfg.upstream_base = v,
                 ),

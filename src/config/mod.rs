@@ -52,7 +52,7 @@ pub struct Config {
     /// 抖动上限（TTFB 极差），超过视为线路不稳。
     pub max_jitter_ms: u32,
     /// 前 N 名额外做一次真实上游 API 延迟探测；0 表示关闭。
-    /// 只测 `/zen/go/v1/models`，不带模型推理噪声。
+    /// 只测 `/inference/go/v1/models`，不带模型推理噪声。
     pub api_top_k: usize,
     /// 每个候选跑几轮 API 探测（取中位数）。
     pub api_rounds: u8,

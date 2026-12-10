@@ -238,7 +238,7 @@ mod tests {
     fn post_request_adds_auth_and_content_length() {
         let req = HttpRequest {
             method: "POST".into(),
-            path: "/zen/go/v1/chat/completions".into(),
+            path: "/inference/go/openai/v1/chat/completions".into(),
             headers: vec![
                 ("Authorization".into(), "Bearer k".into()),
                 ("x-opencode-session".into(), "ses_1".into()),
@@ -246,7 +246,9 @@ mod tests {
             body: "{\"a\":1}".into(),
         };
         let raw = req.rendered("opencode.ai");
-        assert!(raw.starts_with("POST /zen/go/v1/chat/completions HTTP/1.1\r\nHost: opencode.ai\r\n"));
+        assert!(raw.starts_with(
+            "POST /inference/go/openai/v1/chat/completions HTTP/1.1\r\nHost: opencode.ai\r\n"
+        ));
         assert!(raw.contains("Authorization: Bearer k\r\n"));
         assert!(raw.contains("x-opencode-session: ses_1\r\n"));
         assert!(raw.contains("Content-Length: 7\r\n\r\n{\"a\":1}"));
