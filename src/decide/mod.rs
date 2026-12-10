@@ -69,6 +69,8 @@ pub enum KeepReason {
     Throttled,
     /// 当前生效的 IP 已经就是最优。
     AlreadyBest,
+    /// 优势只在单轮里出现，等下一轮复测确认。
+    AwaitingConfirmation,
 }
 
 impl KeepReason {
@@ -78,6 +80,7 @@ impl KeepReason {
             Self::NotSignificant => "优势不够明显",
             Self::Throttled => "距上次切换太近",
             Self::AlreadyBest => "当前已是最优",
+            Self::AwaitingConfirmation => "优势待复测确认",
         }
     }
 }
@@ -87,11 +90,18 @@ impl KeepReason {
 pub struct Current {
     pub ip: String,
     pub colo: String,
+    /// 展示用的握手耗时。
     pub tls_ms: u32,
+    /// 网络分（EMA + 抖动惩罚），用于 TTFB 门槛与线路劣化判断。
+    pub score_ms: u32,
+    /// 统一排序分（网络 / API / 模型三层），与候选表同一口径。
+    pub rank_ms: u32,
     /// 距离上次实际写入过了多久。
     pub since_last_apply: std::time::Duration,
     /// 连续判定劣化的次数。
     pub consecutive_bad: u32,
+    /// 连续多少轮判定当前不是最优。
+    pub consecutive_better: u32,
 }
 
 /// 决策入口。
@@ -102,17 +112,18 @@ pub fn decide(current: Option<&Current>, pool: &[Sample], cfg: &Config) -> Decis
     let allowed: Vec<&Sample> = pool
         .iter()
         .filter(|s| rules::colo_allowed(&s.colo, &cfg.colos))
-        .filter(|s| s.tls_ms <= cfg.max_tls_ms)
+        .filter(|s| s.jitter_ms <= cfg.max_jitter_ms)
+        .filter(|s| s.score_ms() <= cfg.max_ttfb_ms)
         .collect();
 
     if allowed.is_empty() {
         return Decision::Keep(KeepReason::NoCandidate);
     }
 
-    // ② 排序：机房优先级 → TLS 延迟
+    // ② 排序：机房优先级 → TTFB 综合分（含抖动惩罚）
     let best = allowed
         .iter()
-        .min_by_key(|s| (rules::colo_rank(&s.colo, &cfg.colos), s.tls_ms))
+        .min_by_key(|s| (rules::colo_rank(&s.colo, &cfg.colos), s.rank_ms(), s.score_ms()))
         .copied()
         .cloned()
         .expect("allowed 非空");
@@ -134,7 +145,7 @@ pub fn decide(current: Option<&Current>, pool: &[Sample], cfg: &Config) -> Decis
 
     // ③b 当前绑定的机房/延迟未知（刚启动，hosts 里只有 IP）：
     // 没有可比对象，直接对齐到最优；已经是最优就别白写一次。
-    if cur.colo.is_empty() || cur.tls_ms == 0 {
+    if cur.colo.is_empty() || cur.rank_ms == 0 {
         if cur.ip == best.ip {
             return Decision::Keep(KeepReason::AlreadyBest);
         }
@@ -157,20 +168,26 @@ pub fn decide(current: Option<&Current>, pool: &[Sample], cfg: &Config) -> Decis
         };
     }
 
-    // ⑤ 明显更优才换
-    if rules::is_significantly_better(cur.tls_ms, best.tls_ms, cfg.switch_ratio, cfg.switch_min_ms)
-    {
+    // ⑤/⑥ 明显更优，或当前劣化到阈值以上且连续多次。
+    // 两个分支都要再过「连续 N 轮确认」这道死区，避免一次抖动就写 hosts。
+    let significantly = rules::is_significantly_better(
+        cur.rank_ms,
+        best.rank_ms(),
+        cfg.switch_ratio,
+        cfg.switch_min_ms,
+    );
+    let degraded = cur.score_ms > cfg.degrade_ms && cur.consecutive_bad >= cfg.consecutive_bad;
+    if significantly || degraded {
+        if cur.consecutive_better + 1 < cfg.switch_confirm {
+            return Decision::Keep(KeepReason::AwaitingConfirmation);
+        }
         return Decision::Apply {
             sample: best,
-            reason: Reason::SignificantlyBetter,
-        };
-    }
-
-    // ⑥ 当前劣化到阈值以上，且连续多次
-    if cur.tls_ms > cfg.degrade_ms && cur.consecutive_bad >= cfg.consecutive_bad {
-        return Decision::Apply {
-            sample: best,
-            reason: Reason::Degraded,
+            reason: if significantly {
+                Reason::SignificantlyBetter
+            } else {
+                Reason::Degraded
+            },
         };
     }
 
@@ -188,19 +205,28 @@ mod tests {
             colo: colo.into(),
             tcp_ms: tls / 2,
             tls_ms: tls,
+            ttfb_ms: tls,
+            jitter_ms: 0,
+            ema_ms: tls,
             loc: Some("CN".into()),
             exit_ip: None,
-            samples: 2,
+            samples: 3,
+            api_ms: None,
+            chat_ms: None,
         }
     }
 
+    /// 默认当作「上一轮已经确认过一次」，这样老测试仍验证最终决策。
     fn current(ip: &str, colo: &str, tls: u32) -> Current {
         Current {
             ip: ip.into(),
             colo: colo.into(),
             tls_ms: tls,
+            score_ms: tls,
+            rank_ms: tls,
             since_last_apply: Duration::from_secs(3600),
             consecutive_bad: 0,
+            consecutive_better: 1,
         }
     }
 
@@ -248,7 +274,7 @@ mod tests {
 
     #[test]
     fn ignores_slow_candidates() {
-        let pool = vec![sample("sin", "SIN", 900)]; // 超过 max_tls_ms 400
+        let pool = vec![sample("sin", "SIN", 900)]; // 超过 max_ttfb_ms 400
         let d = decide(None, &pool, &cfg());
         assert_eq!(d, Decision::Keep(KeepReason::NoCandidate));
     }
@@ -262,6 +288,43 @@ mod tests {
         match d {
             Decision::Apply { reason, .. } => assert_eq!(reason, Reason::SignificantlyBetter),
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn waits_for_confirmation_rounds() {
+        let pool = vec![sample("b", "SIN", 150)];
+        let mut cur = current("a", "SIN", 200);
+        cur.consecutive_better = 0;
+        assert_eq!(
+            decide(Some(&cur), &pool, &cfg()),
+            Decision::Keep(KeepReason::AwaitingConfirmation)
+        );
+        cur.consecutive_better = 1;
+        assert!(decide(Some(&cur), &pool, &cfg()).is_apply());
+    }
+
+    #[test]
+    fn high_jitter_candidate_is_ignored() {
+        let mut s = sample("b", "SIN", 100);
+        s.jitter_ms = 400; // 极差超过默认 150，线路不稳
+        let pool = vec![s];
+        assert_eq!(
+            decide(None, &pool, &cfg()),
+            Decision::Keep(KeepReason::NoCandidate)
+        );
+    }
+
+    #[test]
+    fn ranks_by_score_not_raw_tls() {
+        // a 的握手更快，但抖动大；综合分反而更高
+        let mut a = sample("a", "SIN", 100);
+        a.jitter_ms = 120; // score 160
+        let b = sample("b", "SIN", 150); // score 150
+        let d = decide(None, &[a, b], &cfg());
+        match d {
+            Decision::Apply { sample, .. } => assert_eq!(sample.ip, "b"),
+            other => panic!("应有候选，得到 {other:?}"),
         }
     }
 
@@ -308,11 +371,11 @@ mod tests {
         }
     }
 
-    /// 劣化分支的现实场景：所有候选都慢（超过默认 max_tls_ms），
-    /// 当前更慢，而且两者差距不够“显著”。需要放宽 max_tls_ms 才能构造。
+    /// 劣化分支的现实场景：所有候选都慢（超过默认 max_ttfb_ms），
+    /// 当前更慢，而且两者差距不够“显著”。需要放宽 max_ttfb_ms 才能构造。
     fn slow_cfg() -> Config {
         let mut c = Config::default();
-        c.max_tls_ms = 2000;
+        c.max_ttfb_ms = 2000;
         c.degrade_ms = 800;
         c
     }
@@ -340,7 +403,7 @@ mod tests {
 
     #[test]
     fn slow_candidates_are_filtered_by_default_config() {
-        // 默认 max_tls_ms=400：候选 880 被过滤，当前 900 也不动
+        // 默认 max_ttfb_ms=400：候选 880 被过滤，当前 900 也不动
         let cur = current("a", "SIN", 900);
         let pool = vec![sample("b", "SIN", 880)];
         let d = decide(Some(&cur), &pool, &cfg());

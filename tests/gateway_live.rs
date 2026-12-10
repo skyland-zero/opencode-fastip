@@ -64,12 +64,12 @@ async fn gateway_serves_models_and_chat() {
             g["members"].as_array().map(Vec::len).unwrap_or(0)
         );
     }
-    assert!(data.iter().any(|m| m["id"] == "group/deepseek"));
+    assert!(data.iter().any(|m| m["id"] == "group/deepseek-flash"));
 
     let resp = client
         .post(format!("{base}/v1/chat/completions"))
         .json(&serde_json::json!({
-            "model": "group/deepseek",
+            "model": "group/deepseek-flash",
             "messages": [{"role": "user", "content": "只回复: ok"}],
             "max_tokens": 8
         }))
@@ -85,7 +85,7 @@ async fn gateway_serves_models_and_chat() {
     let resp = client
         .post(format!("{base}/v1/chat/completions"))
         .json(&serde_json::json!({
-            "model": "group/deepseek",
+            "model": "group/deepseek-flash",
             "messages": [{"role": "user", "content": "只回复: ok"}],
             "max_tokens": 8,
             "stream": true

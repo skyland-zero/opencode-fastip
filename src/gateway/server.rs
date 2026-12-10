@@ -3,7 +3,11 @@
 //! 端点：
 //! - `GET  /health`
 //! - `GET  /v1/models`           目录 + 路由组（`group/<id>`）
-//! - `POST /v1/chat/completions` 选模型（组 → 成员）→ 上游 → 流式透传
+//! - `POST /v1/chat/completions` Chat Completions 入口 → 上游同协议
+//! - `POST /v1/responses`        Responses 入口 → 上游同协议
+//! - `POST /v1/messages`         Anthropic Messages 入口 → 上游同协议
+//!
+//! 调用方用哪种格式进来，就转发到上游同一种协议；不做请求体/响应体转换。
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -22,6 +26,13 @@ use crate::gateway::catalog::Catalog;
 use crate::gateway::config::{GatewayConfig, Stays};
 use crate::gateway::group;
 use crate::gateway::upstream::{Upstream, retryable, truncate};
+
+/// 对外入口：调用方选的协议决定上游路径，原样转发。
+const ENTRYPOINTS: [(&str, &str); 3] = [
+    ("chat-completions", "/v1/chat/completions"),
+    ("responses", "/v1/responses"),
+    ("messages", "/v1/messages"),
+];
 
 /// 共享状态。
 pub struct GatewayState {
@@ -66,6 +77,8 @@ pub fn router(st: Arc<GatewayState>) -> Router {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/responses", post(responses))
+        .route("/v1/messages", post(messages))
         .fallback(not_found)
         .with_state(st)
 }
@@ -118,10 +131,23 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
 }
 
 async fn refresh_catalog(st: &GatewayState) {
+    // 没有上游 key 就拉不了目录，也不该写变化标记。
+    if st.config.read().unwrap().upstream_key.trim().is_empty() {
+        log::info!("没有上游 key，跳过模型目录刷新");
+        return;
+    }
     match st.upstream.fetch_catalog().await {
         Ok(cat) => {
             if let Err(e) = cat.save_cached() {
                 log::warn!("目录缓存写入失败: {e}");
+            }
+            // 免费模型变了就留个标记，UI 心跳会重新展开分组并同步客户端配置。
+            let change = crate::gateway::sync::diff(&st.catalog.read().unwrap(), &cat);
+            if !change.is_empty() {
+                match crate::gateway::sync::SyncMarker::real().write(&change) {
+                    Ok(()) => log::info!("{}，等待客户端同步", change.summary()),
+                    Err(e) => log::warn!("写目录变化标记失败: {e}"),
+                }
             }
             log::info!("模型目录已更新: {} 个模型", cat.models.len());
             *st.catalog.write().unwrap() = cat;
@@ -155,7 +181,7 @@ async fn models(State(st): State<Arc<GatewayState>>, headers: HeaderMap) -> Resp
     let cfg = st.config.read().unwrap().clone();
 
     let mut data: Vec<Value> = Vec::new();
-    for g in &cfg.groups {
+    for g in cfg.groups.iter().filter(|g| g.enabled) {
         let members = group::resolve(g, &cat);
         let context = members
             .iter()
@@ -178,9 +204,13 @@ async fn models(State(st): State<Arc<GatewayState>>, headers: HeaderMap) -> Resp
             "modalities": {"input": input, "output": ["text"]},
             "routing": g.routing.label(),
             "members": members,
+            "native_endpoints": group_endpoints(&group::resolve(g, &cat), &cat),
         }));
     }
     for e in &cat.models {
+        if !cfg.model_enabled(&e.id) {
+            continue;
+        }
         data.push(json!({
             "id": e.id,
             "object": "model",
@@ -190,6 +220,8 @@ async fn models(State(st): State<Arc<GatewayState>>, headers: HeaderMap) -> Resp
             "context_length": e.context,
             "max_output_tokens": e.max_output,
             "limited_regions": e.limited_regions,
+            "api": e.best_api(&cfg.protocol_priority),
+            "native_endpoints": native_endpoints(&[e.id.clone()], &cat),
             "modalities": {"input": e.input_modalities, "output": e.output_modalities},
             "pricing": {
                 "prompt": e.input_price,
@@ -201,10 +233,11 @@ async fn models(State(st): State<Arc<GatewayState>>, headers: HeaderMap) -> Resp
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
-async fn chat_completions(
+async fn completion(
     State(st): State<Arc<GatewayState>>,
     headers: HeaderMap,
     body: Bytes,
+    protocol: &'static str,
 ) -> Response {
     if let Err(r) = authorize(&st, &headers) {
         return r;
@@ -246,12 +279,30 @@ async fn chat_completions(
                     &format!("没有路由组 {gid}"),
                 );
             };
+            if !g.enabled {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "model_not_found",
+                    &format!("路由组 {gid} 已停用"),
+                );
+            }
             let resolved = group::resolve(g, &cat);
             if resolved.is_empty() {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     &format!("路由组 {gid} 里没有可用模型（成员都没匹配上）"),
+                );
+            }
+            let available = group_endpoints(&resolved, &cat);
+            if available.is_empty() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &format!(
+                        "路由组 {gid} 没有成员支持 {protocol} 入口；可用: {}",
+                        endpoint_list(&available)
+                    ),
                 );
             }
             let tick = st.next_round(&g.id);
@@ -263,9 +314,40 @@ async fn chat_completions(
                 ordered.retain(|m| m != &prev);
                 ordered.insert(0, prev);
             }
+            // 只留能以这个入口原样转发的成员；组里其他协议的模型走它们自己的入口。
+            ordered.retain(|m| cat.get(m).is_some_and(|e| e.supports(protocol)));
+            if ordered.is_empty() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &format!(
+                        "路由组 {gid} 没有成员支持 {protocol} 入口；可用: {}",
+                        endpoint_list(&available)
+                    ),
+                );
+            }
             (Some(g.id.clone()), ordered)
         }
-        None => (None, vec![asked.clone()]),
+        None => {
+            if !cfg.model_enabled(&asked) {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "model_not_found",
+                    &format!("模型 {asked} 未启用（gateway.json 的 enabled_models）"),
+                );
+            }
+            if !cat.get(&asked).is_some_and(|e| e.supports(protocol)) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &format!(
+                        "模型 {asked} 不支持 {protocol} 入口；可用: {}",
+                        endpoint_list(&native_endpoints(&[asked.clone()], &cat))
+                    ),
+                );
+            }
+            (None, vec![asked.clone()])
+        }
     };
 
     let mut last: Option<(u16, String, String)> = None; // 状态 / 正文 / 模型
@@ -276,11 +358,7 @@ async fn chat_completions(
         let mut b = v.clone();
         b["model"] = json!(member);
 
-        match st
-            .upstream
-            .chat(&b, entry, proxy, &session)
-            .await
-        {
+        match st.upstream.chat(&b, entry, protocol, proxy, &session).await {
             Ok(resp) => {
                 let status = resp.status();
                 let last_one = i + 1 == members.len();
@@ -320,6 +398,31 @@ async fn chat_completions(
     )
 }
 
+/// 三个入口只决定上游协议；请求体原样透传。
+async fn chat_completions(
+    st: State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    completion(st, headers, body, "chat-completions").await
+}
+
+async fn responses(
+    st: State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    completion(st, headers, body, "responses").await
+}
+
+async fn messages(
+    st: State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    completion(st, headers, body, "messages").await
+}
+
 /// 把上游响应（含流式正文）原样交给客户端。
 async fn forward(resp: reqwest::Response) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -344,6 +447,39 @@ async fn forward(resp: reqwest::Response) -> Response {
 }
 
 // ------------------------------------------------------------ 工具
+
+/// 哪些入口能原样转发。单模型要求自己支持；组只要有成员支持即可
+/// （不做协议转换，所以不同成员落在不同入口上）。
+fn endpoints_for(ids: &[String], cat: &Catalog, all: bool) -> Vec<&'static str> {
+    ENTRYPOINTS
+        .iter()
+        .filter(|(p, _)| {
+            let hit = |id: &String| cat.get(id).is_some_and(|e| e.supports(p));
+            if all {
+                ids.iter().all(hit)
+            } else {
+                ids.iter().any(hit)
+            }
+        })
+        .map(|(_, path)| *path)
+        .collect()
+}
+
+fn native_endpoints(ids: &[String], cat: &Catalog) -> Vec<&'static str> {
+    endpoints_for(ids, cat, true)
+}
+
+fn group_endpoints(ids: &[String], cat: &Catalog) -> Vec<&'static str> {
+    endpoints_for(ids, cat, false)
+}
+
+fn endpoint_list(paths: &[&'static str]) -> String {
+    if paths.is_empty() {
+        "无".to_string()
+    } else {
+        paths.join(", ")
+    }
+}
 
 fn authorize(st: &GatewayState, headers: &HeaderMap) -> Result<(), Response> {
     let key = st.config.read().unwrap().api_key.clone();
@@ -417,7 +553,7 @@ mod tests {
             "fetched_at_ms": 0,
             "models": [
                 {"id":"deepseek-v4.1-flash","name":"DeepSeek","canonical_id":"","limited_regions":false,"recommended_api":"chat-completions","context":1000000,"max_output":0,"input_modalities":["text"],"output_modalities":["text"],"input_price":0.15,"output_price":0.6,"cache_read_price":0.003,"apis":{}},
-                {"id":"muse-ember-1.1-free","name":"Muse Free","canonical_id":"","limited_regions":true,"recommended_api":"responses","context":200000,"max_output":0,"input_modalities":["text"],"output_modalities":["text"],"input_price":0.0,"output_price":0.0,"cache_read_price":0.0,"apis":{}}
+                {"id":"muse-ember-1.1-free","name":"Muse Free","canonical_id":"","limited_regions":true,"recommended_api":"responses","context":200000,"max_output":0,"input_modalities":["text"],"output_modalities":["text"],"input_price":0.0,"output_price":0.0,"cache_read_price":0.0,"apis":{"responses":"http://127.0.0.1:9/v1"}}
             ]
         }))
         .unwrap()
@@ -434,9 +570,28 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
+    async fn post_json_to(st: Arc<GatewayState>, uri: &str, body: &str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = router(st).oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn post_json(st: Arc<GatewayState>, body: &str) -> (StatusCode, Value) {
+        post_json_to(st, "/v1/chat/completions", body).await
+    }
+
     #[tokio::test]
-    async fn models_lists_groups_and_models() {
-        let (status, body) = get_json(state(GatewayConfig::default(), cat()), "/v1/models", None).await;
+    async fn models_lists_enabled_groups_and_models() {
+        let mut cfg = GatewayConfig::default();
+        cfg.enabled_models.push("deepseek-v4.1-flash".into());
+        let (status, body) = get_json(state(cfg, cat()), "/v1/models", None).await;
         assert_eq!(status, StatusCode::OK);
         let ids: Vec<&str> = body["data"]
             .as_array()
@@ -445,14 +600,16 @@ mod tests {
             .map(|m| m["id"].as_str().unwrap())
             .collect();
         assert!(ids.contains(&"group/free"));
-        assert!(ids.contains(&"group/deepseek"));
+        assert!(ids.contains(&"group/deepseek-flash"));
         assert!(ids.contains(&"deepseek-v4.1-flash"));
+        // 没启用的直连模型不列
+        assert!(!ids.contains(&"muse-ember-1.1-free"));
 
         let deepseek = body["data"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["id"] == "group/deepseek")
+            .find(|m| m["id"] == "group/deepseek-flash")
             .unwrap();
         assert_eq!(deepseek["members"], json!(["deepseek-v4.1-flash"]));
         let free = body["data"]
@@ -462,6 +619,100 @@ mod tests {
             .find(|m| m["id"] == "group/free")
             .unwrap();
         assert_eq!(free["members"], json!(["muse-ember-1.1-free"]));
+    }
+
+    #[tokio::test]
+    async fn disabled_group_is_hidden_and_rejected() {
+        let mut cfg = GatewayConfig::default();
+        cfg.groups[0].enabled = false; // free
+        let st = state(cfg, cat());
+        let (_, body) = get_json(st.clone(), "/v1/models", None).await;
+        let ids: Vec<&str> = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.contains(&"group/free"));
+        assert!(ids.contains(&"group/deepseek-flash"));
+
+        let (status, body) =
+            post_json(st, r#"{"model":"group/free","messages":[]}"#).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body["error"]["message"].as_str().unwrap().contains("停用"));
+    }
+
+    #[tokio::test]
+    async fn unlisted_model_is_404_but_enabled_models_pass_the_gate() {
+        let st = state(GatewayConfig::default(), cat());
+        let body = r#"{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}"#;
+        let (status, out) = post_json(st.clone(), body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(out["error"]["message"].as_str().unwrap().contains("未启用"));
+
+        // 启用后能过门槛（上游不可达 → 502，而不是 404）
+        let mut cfg = GatewayConfig::default();
+        cfg.enabled_models.push("deepseek-v4.1-flash".into());
+        let (status, _) = post_json(state(cfg, cat()), body).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn models_expose_native_endpoints() {
+        let mut cfg = GatewayConfig::default();
+        cfg.enabled_models.push("deepseek-v4.1-flash".into());
+        let st = state(cfg, cat());
+        let (_, body) = get_json(st, "/v1/models", None).await;
+        let find = |id: &str| {
+            body["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(find("group/free")["native_endpoints"], json!(["/v1/responses"]));
+        assert_eq!(
+            find("deepseek-v4.1-flash")["native_endpoints"],
+            json!(["/v1/chat/completions"])
+        );
+    }
+
+    #[tokio::test]
+    async fn endpoint_decides_which_group_members_are_eligible() {
+        let st = state(GatewayConfig::default(), cat());
+        // 免费组只有 muse 支持 responses，chat 入口下没有可用成员
+        let (status, body) =
+            post_json_to(st.clone(), "/v1/chat/completions", r#"{"model":"group/free","messages":[]}"#)
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/responses"));
+
+        // 换到 responses 入口：muse 被选中，上游不可达所以是 502 而不是 400
+        let (status, _) = post_json_to(st, "/v1/responses", r#"{"model":"group/free","input":"hi"}"#).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn direct_model_rejects_endpoint_it_does_not_speak() {
+        let mut cfg = GatewayConfig::default();
+        cfg.enabled_models.push("deepseek-v4.1-flash".into());
+        let st = state(cfg, cat());
+        let (status, body) = post_json_to(
+            st,
+            "/v1/responses",
+            r#"{"model":"deepseek-v4.1-flash","input":"hi"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("不支持 responses 入口"));
     }
 
     #[tokio::test]
@@ -510,7 +761,7 @@ mod tests {
             .uri("/v1/chat/completions")
             .header("content-type", "application/json")
             .body(Body::from(
-                r#"{"model":"group/deepseek","messages":[{"role":"user","content":"hi"}]}"#,
+                r#"{"model":"group/deepseek-flash","messages":[{"role":"user","content":"hi"}]}"#,
             ))
             .unwrap();
         let res = router(st).oneshot(req).await.unwrap();

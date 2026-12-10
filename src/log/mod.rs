@@ -54,6 +54,8 @@ pub enum Action {
     Elevate,
     /// 配置变更。
     Config,
+    /// 接入 pi / opencode。
+    Provider,
     /// 应用自身（启动、退出、暂停）。
     System,
 }
@@ -66,6 +68,7 @@ impl Action {
             Self::Apply => "应用",
             Self::Elevate => "提权",
             Self::Config => "配置",
+            Self::Provider => "接入",
             Self::System => "系统",
         }
     }
@@ -77,16 +80,18 @@ impl Action {
             Self::Apply => "apply",
             Self::Elevate => "elevate",
             Self::Config => "config",
+            Self::Provider => "provider",
             Self::System => "system",
         }
     }
 
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Probe,
         Self::Decide,
         Self::Apply,
         Self::Elevate,
         Self::Config,
+        Self::Provider,
         Self::System,
     ];
 }

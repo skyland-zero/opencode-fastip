@@ -5,21 +5,33 @@
 
 use std::process::Command;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+/// CREATE_NO_WINDOW：GUI 应用拉起控制台子进程时不闪黑框。
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x0800_0000;
+
 /// 计划任务名。
 pub const TASK_NAME: &str = "opencode-fastip\\ApplyHosts";
 
 /// 任务是否已注册。
 pub fn task_exists() -> bool {
-    let out = Command::new("schtasks")
-        .args(["/Query", "/TN", TASK_NAME])
-        .output();
+    let mut cmd = Command::new("schtasks");
+    cmd.args(["/Query", "/TN", TASK_NAME]);
+    #[cfg(windows)]
+    cmd.creation_flags(NO_WINDOW);
+    let out = cmd.output();
     matches!(out, Ok(o) if o.status.success())
 }
 
 /// 触发任务（普通权限即可，任务本身带 Highest）。
 pub fn run_task() -> Result<(), String> {
-    let out = Command::new("schtasks")
-        .args(["/Run", "/TN", TASK_NAME])
+    let mut cmd = Command::new("schtasks");
+    cmd.args(["/Run", "/TN", TASK_NAME]);
+    #[cfg(windows)]
+    cmd.creation_flags(NO_WINDOW);
+    let out = cmd
         .output()
         .map_err(|e| format!("启动 schtasks 失败: {e}"))?;
     if out.status.success() {

@@ -43,6 +43,26 @@ pub enum Routing {
 }
 
 impl Routing {
+    /// 所有策略（界面里循环切换用）。
+    pub const ALL: [Self; 10] = [
+        Self::Order,
+        Self::Free,
+        Self::FreeCheap,
+        Self::Expiring,
+        Self::Cheap,
+        Self::Fast,
+        Self::Smart,
+        Self::Weight,
+        Self::Rotate,
+        Self::Manual,
+    ];
+
+    /// 下一个策略（循环）。
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Order => "按顺序",
@@ -143,6 +163,17 @@ impl ProxyConfig {
     }
 }
 
+/// 默认协议优先顺序（最常用的在最前）。
+pub fn default_protocol_priority() -> Vec<String> {
+    ["chat-completions", "responses", "messages"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// 网关认识的协议名。
+pub const KNOWN_PROTOCOLS: [&str; 3] = ["chat-completions", "responses", "messages"];
+
 /// 一个路由组。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -151,10 +182,15 @@ pub struct GroupConfig {
     pub id: String,
     /// 显示名。
     pub name: String,
+    /// 是否对下游提供（停用后不列出、请求 404）。
+    pub enabled: bool,
     /// 备注，显示在名字下。
     pub note: String,
     /// 成员：模型 id，或模式（`*` glob、`free:*`、`re:...`）。
     pub members: Vec<String>,
+    /// 停用的成员：仍留在 `members` 里占位，但不参与选路与模型聚合。
+    #[serde(default)]
+    pub disabled_members: Vec<String>,
     /// 选路策略。
     pub routing: Routing,
     /// 会话粘性。
@@ -170,8 +206,10 @@ impl Default for GroupConfig {
         Self {
             id: String::new(),
             name: String::new(),
+            enabled: true,
             note: String::new(),
             members: Vec::new(),
+            disabled_members: Vec::new(),
             routing: Routing::Order,
             stays: Stays::Auto,
             weight: BTreeMap::new(),
@@ -196,6 +234,54 @@ impl GroupConfig {
         }
         out.trim_end_matches('-').to_string()
     }
+
+    /// 成员是否启用（不在停用清单里）。
+    pub fn member_enabled(&self, member: &str) -> bool {
+        !self.disabled_members.iter().any(|m| m == member)
+    }
+
+    /// 启用或停用成员；停用只做标记，不把它从 `members` 里移走。
+    pub fn set_member_enabled(&mut self, member: &str, enabled: bool) {
+        if enabled {
+            self.disabled_members.retain(|m| m != member);
+        } else if !self.disabled_members.iter().any(|m| m == member) {
+            self.disabled_members.push(member.to_string());
+        }
+    }
+
+    /// 删除成员，同时清掉它的停用标记。
+    pub fn remove_member(&mut self, member: &str) {
+        self.members.retain(|m| m != member);
+        self.disabled_members.retain(|m| m != member);
+    }
+
+    /// 添加成员；已存在（哪怕被停用）就重新启用，返回是否真的追加了。
+    pub fn add_member(&mut self, member: String) -> bool {
+        let member = member.trim().to_string();
+        if member.is_empty() {
+            return false;
+        }
+        if let Some(existing) = self.members.iter().find(|m| *m == &member).cloned() {
+            self.set_member_enabled(&existing, true);
+            return false;
+        }
+        self.members.push(member);
+        true
+    }
+
+    /// 把 `from` 位置的成员移到 `to`（越界夹到合法范围），返回是否有变化。
+    pub fn move_member(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.members.len() {
+            return false;
+        }
+        let to = to.min(self.members.len() - 1);
+        if to == from {
+            return false;
+        }
+        let member = self.members.remove(from);
+        self.members.insert(to, member);
+        true
+    }
 }
 
 /// 网关配置。
@@ -214,10 +300,14 @@ pub struct GatewayConfig {
     pub upstream_key: String,
     /// 客户端（agent）里的供应商名：模型写作 `provider/group`。
     pub provider: String,
+    /// 协议优先顺序（如 `chat-completions`、`responses`、`messages`）。
+    pub protocol_priority: Vec<String>,
     /// 代理。
     pub proxy: ProxyConfig,
     /// 路由组。
     pub groups: Vec<GroupConfig>,
+    /// 直连模型里对下游启用的那些（不经过组的模型 id）。
+    pub enabled_models: Vec<String>,
     /// 模型目录刷新间隔（分钟）。
     pub catalog_refresh_minutes: u32,
     /// 上游请求超时（秒）。
@@ -233,25 +323,44 @@ impl Default for GatewayConfig {
             upstream_base: DEFAULT_UPSTREAM.to_string(),
             upstream_key: String::new(),
             provider: DEFAULT_PROVIDER.to_string(),
+            protocol_priority: default_protocol_priority(),
             proxy: ProxyConfig::default(),
             groups: default_groups(),
+            enabled_models: Vec::new(),
             catalog_refresh_minutes: 30,
             request_timeout_seconds: 600,
         }
     }
 }
 
-/// key 的展示形式：只露最后 4 位，空 key 显示「未填写」。
+/// key 的展示形式：只露最后 4 位，掩码点数跟随 key 长度（至少 4、至多 32），
+/// 这样预览的宽度能反映 key 有多长；空 key 显示「未填写」。
 pub fn mask_key(key: &str) -> String {
     let k = key.trim();
     if k.is_empty() {
         return "未填写".to_string();
     }
+    let n = k.chars().count();
     let tail: String = k
         .chars()
-        .skip(k.chars().count().saturating_sub(4))
+        .skip(n.saturating_sub(4))
         .collect();
-    format!("••••{tail}")
+    let dots = n.saturating_sub(4).clamp(4, 32);
+    format!("{}{tail}", "•".repeat(dots))
+}
+
+/// 生成一个随机客户端 key（`sk-` + 32 位十六进制，来自系统随机数）。
+pub fn generate_key() -> String {
+    use std::fmt::Write;
+
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).expect("系统随机数不可用");
+    let mut out = String::with_capacity(3 + bytes.len() * 2);
+    out.push_str("sk-");
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// 代理地址的展示形式：URL 里嵌的账号密码不显示。
@@ -269,7 +378,7 @@ pub fn mask_proxy(url: &str) -> String {
     }
 }
 
-/// 开箱即用的两个组：免费池与 DeepSeek。
+/// 开箱即用的两个组：免费池与 DeepSeek V4.1 Flash。
 pub fn default_groups() -> Vec<GroupConfig> {
     vec![
         GroupConfig {
@@ -282,11 +391,11 @@ pub fn default_groups() -> Vec<GroupConfig> {
             ..Default::default()
         },
         GroupConfig {
-            id: "deepseek".to_string(),
-            name: "DeepSeek".to_string(),
-            note: "所有 DeepSeek 模型".to_string(),
-            members: vec!["*deepseek*".to_string()],
-            routing: Routing::Cheap,
+            id: "deepseek-flash".to_string(),
+            name: "DeepSeek Flash".to_string(),
+            note: "只用 deepseek-v4.1-flash".to_string(),
+            members: vec!["deepseek-v4.1-flash".to_string()],
+            routing: Routing::Order,
             stays: Stays::Session,
             ..Default::default()
         },
@@ -297,6 +406,16 @@ impl GatewayConfig {
     /// `%LOCALAPPDATA%\opencode-fastip\gateway.json`。
     pub fn path() -> PathBuf {
         crate::config::Config::data_dir().join("gateway.json")
+    }
+
+    /// 这个路由组对下游提供吗？
+    pub fn group_enabled(&self, id: &str) -> bool {
+        self.groups.iter().any(|g| g.id == id && g.enabled)
+    }
+
+    /// 这个直连模型对下游提供吗？
+    pub fn model_enabled(&self, id: &str) -> bool {
+        self.enabled_models.iter().any(|m| m == id)
     }
 
     /// 读配置；文件不存在时返回默认值并写出一份，便于用户直接改。
@@ -340,6 +459,21 @@ impl GatewayConfig {
             self.provider = DEFAULT_PROVIDER.to_string();
             fixed.push("provider");
         }
+        self.protocol_priority = {
+            let mut seen = std::collections::BTreeSet::new();
+            let kept: Vec<String> = self
+                .protocol_priority
+                .iter()
+                .map(|p| p.trim().to_string())
+                .filter(|p| KNOWN_PROTOCOLS.contains(&p.as_str()) && seen.insert(p.clone()))
+                .collect();
+            if kept.is_empty() {
+                fixed.push("protocol_priority");
+                default_protocol_priority()
+            } else {
+                kept
+            }
+        };
         if self.catalog_refresh_minutes < 1 {
             self.catalog_refresh_minutes = 30;
             fixed.push("catalog_refresh_minutes");
@@ -348,6 +482,15 @@ impl GatewayConfig {
             self.request_timeout_seconds = 600;
             fixed.push("request_timeout_seconds");
         }
+        // 直连模型：去空白、去重（顺序保留）
+        self.enabled_models = {
+            let mut seen = std::collections::BTreeSet::new();
+            self.enabled_models
+                .iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty() && seen.insert(m.clone()))
+                .collect()
+        };
         // 组的 id 与小写、去重
         let mut seen = std::collections::BTreeSet::new();
         self.groups.retain_mut(|g| {
@@ -360,6 +503,13 @@ impl GatewayConfig {
             }
             g.members.retain(|m| !m.trim().is_empty());
             g.members.dedup();
+            g.disabled_members = g
+                .disabled_members
+                .iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| g.members.contains(m))
+                .collect();
+            g.disabled_members.dedup();
             if g.id.is_empty() || g.members.is_empty() || !seen.insert(g.id.clone()) {
                 return false;
             }
@@ -380,9 +530,78 @@ mod tests {
         assert!(c.upstream_base.contains("opencode.ai"));
         assert_eq!(c.provider, "laputa");
         let ids: Vec<_> = c.groups.iter().map(|g| g.id.as_str()).collect();
-        assert_eq!(ids, ["free", "deepseek"]);
+        assert_eq!(ids, ["free", "deepseek-flash"]);
         assert_eq!(c.groups[0].members, ["free:*"]);
-        assert_eq!(c.groups[1].routing, Routing::Cheap);
+        assert_eq!(c.groups[1].name, "DeepSeek Flash");
+        assert_eq!(c.groups[1].members, ["deepseek-v4.1-flash"]);
+        assert_eq!(c.groups[1].routing, Routing::Order);
+        assert!(c.groups.iter().all(|g| g.enabled), "组默认启用");
+        assert!(c.enabled_models.is_empty(), "直连模型默认一个都不启用");
+    }
+
+    #[test]
+    fn enabled_helpers_follow_the_config() {
+        let mut c = GatewayConfig::default();
+        assert!(c.group_enabled("free"));
+        assert!(!c.group_enabled("nope"));
+        assert!(!c.model_enabled("gpt-6-luna"));
+
+        c.groups[0].enabled = false;
+        c.enabled_models.push("gpt-6-luna".into());
+        assert!(!c.group_enabled("free"));
+        assert!(c.model_enabled("gpt-6-luna"));
+    }
+
+    #[test]
+    fn sanitize_cleans_enabled_models() {
+        let mut c = GatewayConfig {
+            enabled_models: vec![
+                " a ".into(),
+                "a".into(),
+                "".into(),
+                "b".into(),
+            ],
+            ..Default::default()
+        };
+        c.sanitize();
+        assert_eq!(c.enabled_models, ["a", "b"]);
+    }
+
+    #[test]
+    fn member_list_can_move_toggle_and_remove() {
+        let mut g = GroupConfig {
+            members: vec!["a".into(), "b".into(), "c".into()],
+            ..Default::default()
+        };
+        assert!(g.member_enabled("b"));
+        g.set_member_enabled("b", false);
+        assert!(!g.member_enabled("b"));
+        assert_eq!(g.members, ["a", "b", "c"], "停用不挪位置");
+        assert!(g.move_member(2, 0));
+        assert_eq!(g.members, ["c", "a", "b"]);
+        assert!(!g.move_member(9, 0));
+        assert!(!g.add_member(" b ".into()), "已存在只是重新启用");
+        assert!(g.member_enabled("b"));
+        assert_eq!(g.members, ["c", "a", "b"]);
+        assert!(g.add_member("d".into()));
+        g.remove_member("b");
+        assert_eq!(g.members, ["c", "a", "d"]);
+        assert!(g.disabled_members.is_empty());
+    }
+
+    #[test]
+    fn sanitize_drops_stale_disabled_markers() {
+        let mut c = GatewayConfig {
+            groups: vec![GroupConfig {
+                id: "g".into(),
+                members: vec!["a".into(), "b".into()],
+                disabled_members: vec![" b ".into(), "b".into(), "gone".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        c.sanitize();
+        assert_eq!(c.groups[0].disabled_members, ["b"]);
     }
 
     #[test]
@@ -447,8 +666,21 @@ mod tests {
     fn mask_key_hides_all_but_tail() {
         assert_eq!(mask_key(""), "未填写");
         assert_eq!(mask_key("   "), "未填写");
-        assert_eq!(mask_key("oc_sk_1234567890ab"), "••••90ab");
+        assert_eq!(mask_key("oc_sk_1234567890ab"), format!("{}90ab", "•".repeat(14)));
         assert_eq!(mask_key("abc"), "••••abc");
+        // 掩码点数封顶 32，再长也不会把行撑爆
+        let long = "x".repeat(80);
+        assert_eq!(mask_key(&long), format!("{}xxxx", "•".repeat(32)));
+    }
+
+    #[test]
+    fn generate_key_is_random_and_prefixed() {
+        let a = generate_key();
+        let b = generate_key();
+        assert!(a.starts_with("sk-"));
+        assert_eq!(a.len(), 35);
+        assert!(a[3..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 
     #[test]

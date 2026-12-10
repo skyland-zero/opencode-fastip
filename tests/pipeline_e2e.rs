@@ -33,9 +33,14 @@ fn sample(ip: &str, colo: &str, tls: u32) -> Sample {
         colo: colo.into(),
         tcp_ms: tls / 2,
         tls_ms: tls,
+        ttfb_ms: tls,
+        jitter_ms: 0,
+        ema_ms: tls,
         loc: Some("CN".into()),
         exit_ip: None,
-        samples: 2,
+        samples: 3,
+        api_ms: None,
+        chat_ms: None,
     }
 }
 
@@ -124,8 +129,11 @@ fn decision_then_apply_writes_hosts_block() {
         ip: "104.18.11.66".into(),
         colo: "LAX".into(),
         tls_ms: 320,
+        score_ms: 320,
+        rank_ms: 320,
         since_last_apply: Duration::from_secs(3600),
         consecutive_bad: 0,
+        consecutive_better: 1,
     };
     let d = decide::decide(Some(&cur), &pool, &cfg);
     let Decision::Apply { sample: best, .. } = d else {

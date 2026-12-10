@@ -65,7 +65,7 @@ pub fn resolve(g: &GroupConfig, catalog: &Catalog) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for m in &g.members {
         let m = m.trim();
-        if m.is_empty() || is_pattern(m) {
+        if m.is_empty() || is_pattern(m) || !g.member_enabled(m) {
             continue;
         }
         if !out.iter().any(|x| x == m) {
@@ -74,7 +74,7 @@ pub fn resolve(g: &GroupConfig, catalog: &Catalog) -> Vec<String> {
     }
     for m in &g.members {
         let m = m.trim();
-        if !is_pattern(m) {
+        if !is_pattern(m) || !g.member_enabled(m) {
             continue;
         }
         for e in &catalog.models {
@@ -84,6 +84,47 @@ pub fn resolve(g: &GroupConfig, catalog: &Catalog) -> Vec<String> {
         }
     }
     out
+}
+
+/// 把 `free:*` 展开成目录里的全部免费模型 id：已有的具体成员保持原顺序
+/// （顺序就是优先级），目录里的免费模型只补缺。返回是否有改动。
+pub fn expand_free(g: &mut GroupConfig, catalog: &Catalog) -> bool {
+    let all_free = |m: &str| matches!(m.trim(), "free:*" | "free:");
+    if !g.members
+        .iter()
+        .any(|m| all_free(m) && g.member_enabled(m))
+    {
+        return false;
+    }
+    let free: Vec<String> = catalog
+        .models
+        .iter()
+        .filter(|m| m.is_free())
+        .map(|m| m.id.clone())
+        .collect();
+    if free.is_empty() {
+        return false;
+    }
+    let mut members: Vec<String> = Vec::new();
+    for m in &g.members {
+        let m = m.trim();
+        if m.is_empty() || (all_free(m) && g.member_enabled(m)) {
+            continue;
+        }
+        if !members.iter().any(|x| x == m) {
+            members.push(m.to_string());
+        }
+    }
+    for f in free {
+        if !members.iter().any(|x| x == &f) {
+            members.push(f);
+        }
+    }
+    if members == g.members {
+        return false;
+    }
+    g.members = members;
+    true
 }
 
 /// 按策略排序（第一个是首选，其余是故障转移顺序）。
@@ -168,6 +209,7 @@ mod tests {
             output_price: output,
             cache_read_price: 0.0,
             priced: true,
+            reasoning: false,
             apis: Default::default(),
         }
     }
@@ -251,6 +293,39 @@ mod tests {
             resolve(&g, &c),
             ["muse-ember-1.1-free", "iceman-contributor-free"]
         );
+    }
+
+    #[test]
+    fn expand_free_replaces_pattern_keeping_priority() {
+        let c = catalog();
+        // 已排在前面的具体成员保持位置，free:* 剩下的成员补在后面
+        let mut g = group(&["iceman-contributor-free", "free:*"], Routing::Order);
+        assert!(expand_free(&mut g, &c));
+        assert_eq!(
+            g.members,
+            ["iceman-contributor-free", "muse-ember-1.1-free"]
+        );
+        // 已经展开过就不再动
+        assert!(!expand_free(&mut g, &c));
+    }
+
+    #[test]
+    fn disabled_members_are_skipped_in_both_passes() {
+        let c = catalog();
+        let mut g = group(&["glm-5.3", "*deepseek*", "free:*"], Routing::Order);
+        g.set_member_enabled("glm-5.3", false);
+        g.set_member_enabled("*deepseek*", false);
+        g.set_member_enabled("free:*", false);
+        assert!(resolve(&g, &c).is_empty());
+        assert!(!expand_free(&mut g, &c), "停用的 free:* 不展开");
+        assert_eq!(g.members.len(), 3, "停用不删除成员");
+    }
+
+    #[test]
+    fn expand_free_waits_for_a_catalog_with_free_models() {
+        let mut g = group(&["free:*"], Routing::Free);
+        assert!(!expand_free(&mut g, &Catalog::default()));
+        assert_eq!(g.members, ["free:*"]);
     }
 
     #[test]

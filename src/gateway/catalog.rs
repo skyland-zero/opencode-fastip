@@ -39,11 +39,39 @@ pub struct ModelEntry {
     /// 上游给了价格信息（缺价格时不当成免费）。
     #[serde(default = "priced_default")]
     pub priced: bool,
+    /// 是否支持推理/思考。
+    #[serde(default)]
+    pub reasoning: bool,
     /// 协议 → base_url。
     pub apis: BTreeMap<String, String>,
 }
 
 impl ModelEntry {
+    /// 最优先的协议：按 `priority` 取第一个支持的。
+    ///
+    /// 目录里没有协议信息（通用网关）时用 `chat-completions`，保持旧行为。
+    pub fn best_api(&self, priority: &[String]) -> String {
+        if self.apis.is_empty() {
+            return "chat-completions".to_string();
+        }
+        priority
+            .iter()
+            .find(|p| self.apis.contains_key(*p))
+            .cloned()
+            .or_else(|| self.apis.keys().next().cloned())
+            .unwrap_or_else(|| "chat-completions".to_string())
+    }
+
+    /// 这个协议能否原样转发给该模型：由调用方选的入口决定，不再猜测。
+    ///
+    /// 目录没写 `apis`（通用 OpenAI 兼容网关）时只认 chat-completions。
+    pub fn supports(&self, protocol: &str) -> bool {
+        if self.apis.is_empty() {
+            return protocol == "chat-completions";
+        }
+        self.apis.contains_key(protocol)
+    }
+
     /// 输入输出都不要钱才算免费（与上游的 `free` 标记一致）。
     pub fn is_free(&self) -> bool {
         self.priced && self.input_price == 0.0 && self.output_price == 0.0
@@ -154,9 +182,28 @@ impl ModelEntry {
                 num(pricing.get("input_cache_read"))
             },
             priced,
+            reasoning: v
+                .get("reasoning")
+                .and_then(|b| b.as_bool())
+                .or_else(|| {
+                    v.get("capabilities")
+                        .and_then(|c| c.get("reasoning"))
+                        .and_then(|r| r.get("supported"))
+                        .and_then(|b| b.as_bool())
+                })
+                .unwrap_or(false),
             apis,
             id,
         })
+    }
+}
+
+/// 协议对应的请求路径。
+pub fn protocol_path(protocol: &str) -> &'static str {
+    match protocol {
+        "responses" => "responses",
+        "messages" => "messages",
+        _ => "chat/completions",
     }
 }
 
@@ -320,5 +367,56 @@ mod tests {
     fn empty_or_bad_body_gives_empty_catalog() {
         assert!(Catalog::parse(&serde_json::json!({})).is_empty());
         assert!(Catalog::parse(&serde_json::json!({"data": []})).is_empty());
+    }
+
+    #[test]
+    fn best_api_follows_priority_then_model_support() {
+        let c = Catalog::parse(&sample());
+        let ds = c.get("deepseek-v4.1-flash").unwrap();
+        let responses_first = vec!["responses".to_string(), "chat-completions".to_string()];
+        // 只支持 chat-completions 的模型不会被拉到 responses
+        assert_eq!(ds.best_api(&responses_first), "chat-completions");
+
+        let mut multi = ds.clone();
+        multi
+            .apis
+            .insert("responses".into(), "https://example.test/r".into());
+        assert_eq!(multi.best_api(&responses_first), "responses");
+        let chat_first = vec!["chat-completions".to_string(), "responses".to_string()];
+        assert_eq!(multi.best_api(&chat_first), "chat-completions");
+
+        // 目录里没有协议信息：保持旧行为
+        let mut bare = ds.clone();
+        bare.apis.clear();
+        assert_eq!(bare.best_api(&responses_first), "chat-completions");
+    }
+
+    #[test]
+    fn supports_follows_the_catalog_not_the_priority() {
+        let c = Catalog::parse(&sample());
+        let ds = c.get("deepseek-v4.1-flash").unwrap();
+        assert!(ds.supports("chat-completions"));
+        assert!(!ds.supports("responses"));
+        assert!(!ds.supports("messages"));
+
+        let mut bare = ds.clone();
+        bare.apis.clear();
+        assert!(bare.supports("chat-completions"));
+        assert!(!bare.supports("responses"));
+
+        let mut multi = ds.clone();
+        multi
+            .apis
+            .insert("responses".into(), "https://example.test/r".into());
+        assert!(multi.supports("responses"));
+        assert!(!multi.supports("messages"));
+    }
+
+    #[test]
+    fn protocol_paths_match_the_api_names() {
+        assert_eq!(protocol_path("chat-completions"), "chat/completions");
+        assert_eq!(protocol_path("responses"), "responses");
+        assert_eq!(protocol_path("messages"), "messages");
+        assert_eq!(protocol_path("whatever"), "chat/completions");
     }
 }

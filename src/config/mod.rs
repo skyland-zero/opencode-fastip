@@ -42,8 +42,24 @@ pub struct Config {
     pub coarse_concurrency: usize,
     /// 进入精测的候选数。
     pub fine_top_k: usize,
-    /// 精测耗时上限，超过视为不合格。
-    pub max_tls_ms: u32,
+    /// HTTP 首字节耗时上限（EMA），超过视为不合格。旧配置名 `max_tls_ms` 自动兼容。
+    #[serde(alias = "max_tls_ms")]
+    pub max_ttfb_ms: u32,
+    /// 精测轮数（多轮取中位数 + EMA + 抖动）。
+    pub probe_rounds: u8,
+    /// EMA 权重：新样本占比，越大越跟手。
+    pub ema_alpha: f64,
+    /// 抖动上限（TTFB 极差），超过视为线路不稳。
+    pub max_jitter_ms: u32,
+    /// 前 N 名额外做一次真实上游 API 延迟探测；0 表示关闭。
+    /// 只测 `/zen/go/v1/models`，不带模型推理噪声。
+    pub api_top_k: usize,
+    /// 每个候选跑几轮 API 探测（取中位数）。
+    pub api_rounds: u8,
+    /// 端到端校验用的免费模型（最终选出的 IP 跑一次 chat）。
+    pub api_probe_model: String,
+    /// 明显更优后还要连续几轮复测确认才真正写入。
+    pub switch_confirm: u32,
 
     /// 显著更优才切换：比例门槛。
     pub switch_ratio: f64,
@@ -83,7 +99,14 @@ impl Default for Config {
             coarse_concurrency: 32,
             // M1 实测：64 个精测能拿到约 16 个 colo，合格 9 个
             fine_top_k: 64,
-            max_tls_ms: 400,
+            max_ttfb_ms: 400,
+            probe_rounds: 3,
+            ema_alpha: 0.4,
+            max_jitter_ms: 150,
+            api_top_k: 5,
+            api_rounds: 2,
+            api_probe_model: "subq-savant-1.4-free".to_string(),
+            switch_confirm: 2,
 
             switch_ratio: 0.15,
             switch_min_ms: 12,
@@ -123,6 +146,35 @@ impl Config {
         if !(0.0..=1.0).contains(&self.switch_ratio) {
             self.switch_ratio = 0.15;
             fixed.push("switch_ratio");
+        }
+        if !(1..=8).contains(&self.probe_rounds) {
+            self.probe_rounds = 3;
+            fixed.push("probe_rounds");
+        }
+        if !(0.05..=0.95).contains(&self.ema_alpha) {
+            self.ema_alpha = 0.4;
+            fixed.push("ema_alpha");
+        }
+        if !(10..=1000).contains(&self.max_jitter_ms) {
+            self.max_jitter_ms = 150;
+            fixed.push("max_jitter_ms");
+        }
+        if self.api_top_k > 32 {
+            self.api_top_k = 5;
+            fixed.push("api_top_k");
+        }
+        if !(1..=5).contains(&self.api_rounds) {
+            self.api_rounds = 2;
+            fixed.push("api_rounds");
+        }
+        self.api_probe_model = self.api_probe_model.trim().to_string();
+        if self.api_probe_model.is_empty() {
+            self.api_probe_model = "subq-savant-1.4-free".to_string();
+            fixed.push("api_probe_model");
+        }
+        if !(1..=5).contains(&self.switch_confirm) {
+            self.switch_confirm = 2;
+            fixed.push("switch_confirm");
         }
         if self.hosts_entries.is_empty() {
             self.hosts_entries = DEFAULT_HOSTS_ENTRIES.iter().map(|s| s.to_string()).collect();
@@ -187,6 +239,10 @@ mod tests {
         assert!(c.guard_mode);
         assert!(c.confirm_before_apply);
         assert!(c.ui_animations, "动效默认开");
+        assert_eq!(c.probe_rounds, 3);
+        assert!((c.ema_alpha - 0.4).abs() < f64::EPSILON);
+        assert_eq!(c.max_jitter_ms, 150);
+        assert_eq!(c.switch_confirm, 2);
         assert_eq!(c.interval().as_secs(), 1800);
     }
 
@@ -198,6 +254,10 @@ mod tests {
             fine_top_k: 0,
             coarse_timeout_ms: 1,
             switch_ratio: 2.0,
+            probe_rounds: 99,
+            ema_alpha: f64::NAN,
+            max_jitter_ms: 0,
+            switch_confirm: 0,
             ..Default::default()
         };
         let fixed = c.sanitize();
@@ -206,11 +266,26 @@ mod tests {
         assert!(fixed.contains(&"fine_top_k"));
         assert!(fixed.contains(&"coarse_timeout_ms"));
         assert!(fixed.contains(&"switch_ratio"));
+        assert!(fixed.contains(&"probe_rounds"));
+        assert!(fixed.contains(&"ema_alpha"));
+        assert!(fixed.contains(&"max_jitter_ms"));
+        assert!(fixed.contains(&"switch_confirm"));
         assert_eq!(c.interval_minutes, 5);
         assert_eq!(c.coarse_concurrency, 32);
         assert_eq!(c.fine_top_k, 64);
         assert_eq!(c.coarse_timeout_ms, 800);
         assert_eq!(c.switch_ratio, 0.15);
+        assert_eq!(c.probe_rounds, 3);
+        assert!((c.ema_alpha - 0.4).abs() < f64::EPSILON);
+        assert_eq!(c.max_jitter_ms, 150);
+        assert_eq!(c.switch_confirm, 2);
+    }
+
+    #[test]
+    fn old_max_tls_ms_config_still_loads() {
+        let old = r#"{"max_tls_ms": 500}"#;
+        let c: Config = serde_json::from_str(old).unwrap();
+        assert_eq!(c.max_ttfb_ms, 500);
     }
 
     #[test]

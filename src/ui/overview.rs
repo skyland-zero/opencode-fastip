@@ -18,7 +18,6 @@ pub fn page(st: AppState) -> View {
                 .gap(px(12.0))
                 .child(routing_card(st.clone()))
                 .child(super::status::current_card(st.clone()))
-                .child(super::status::action_row(st.clone()))
                 .child(recent_logs(st)),
         ),
     )

@@ -6,6 +6,9 @@ pub mod gateway;
 pub mod logs;
 pub mod motion;
 pub mod overview;
+pub mod picker;
+pub mod prompt;
+pub mod providers;
 pub mod settings;
 pub mod state;
 pub mod status;
@@ -13,10 +16,18 @@ pub mod theme;
 pub mod widgets;
 
 use nsh_base::theme;
+use nsh_core::element::ImageSrc;
 use nsh_core::element::desktop::{MenuItem, OpenChange, quit, set_quit_mode, set_tray, tray};
 use nsh_core::prelude::*;
 
 use state::{AppState, Tab};
+
+/// 托盘用的单色标记。内联 SVG：不依赖运行时资源定位，
+/// `cargo run` 直跑和打包后都能显示。
+const MARK_SVG: &str = include_str!("../../assets/tray.svg");
+
+/// 标题栏用的彩色宝石（与应用图标同一颗）。
+const GEM_SVG: &str = include_str!("../../assets/mark.svg");
 
 /// 根组件：托盘、每秒心跳、主窗口。
 ///
@@ -37,6 +48,7 @@ pub fn App() -> impl IntoElement {
         let s = st.clone();
         set_tray(
             tray()
+                .icon(ImageSrc::svg_markup(MARK_SVG))
                 .tooltip(tooltip_text(&s))
                 .menu([
                     MenuItem::new("立即检测").on_select({
@@ -123,7 +135,7 @@ pub fn App() -> impl IntoElement {
                 attrs.backdrop = Some(nsh_core::desktop::Backdrop::Window);
                 attrs
             })
-            .default_size(nsh_core::geometry::size(px(440.0), px(520.0)))
+            .default_size(nsh_core::geometry::size(px(640.0), px(480.0)))
             .open(move || s_open.win_open.get())
             .on_open_change(move |e: &OpenChange| {
                 if !e.open {
@@ -150,10 +162,12 @@ fn root(st: AppState) -> View {
                 .child(page_body(st.clone(), Tab::Overview, overview::page))
                 .child(page_body(st.clone(), Tab::Ip, status::page))
                 .child(page_body(st.clone(), Tab::Gateway, gateway::page))
+                .child(page_body(st.clone(), Tab::Providers, providers::page))
                 .child(page_body(st.clone(), Tab::Logs, logs::page))
                 .child(page_body(st.clone(), Tab::Settings, settings::page)),
         )
-        .child(status::footer(st))
+        .child(status::footer(st.clone()))
+        .child(prompt::prompt_modal(st))
 }
 
 /// 当前页：切页时从切换方向的一侧滑入（绘制位移，不影响布局）。
@@ -184,6 +198,11 @@ fn title_bar(st: AppState) -> impl IntoElement {
         .px(px(12.0))
         .gap(px(8.0))
         .bg(t.background)
+        .child(
+            svg(ImageSrc::svg_markup(GEM_SVG))
+                .w(px(15.0))
+                .h(px(16.0)),
+        )
         .child(
             view()
                 .w(px(8.0))

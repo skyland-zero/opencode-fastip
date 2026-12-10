@@ -1,6 +1,13 @@
 //! Cloudflare 边缘网段与候选地址生成。
 
-/// Cloudflare 公布的 IPv4 段（`https://www.cloudflare.com/ips-v4`，2026-12 快照）。
+/// Cloudflare IPv4 候选段（扩展池）。
+///
+/// 基线来自官方公布的段（`https://www.cloudflare.com/ips-v4`），但社区主流工具
+/// （XIU2/CloudflareSpeedTest 的 `ip.txt`）用的是更贴近实际在用的扩展列表：
+/// - `104.16.0.0/12` 覆盖官方 `/13` + `/14` 之外的 `104.28–104.31`；
+/// - `172.64.*` 细分，再补上 `172.65/66/67.0.0/16`。
+///
+/// 这里采用同一份扩展列表，仍按 `sample_candidates` 的规则采样。
 pub const CF_RANGES: &[&str] = &[
     "173.245.48.0/20",
     "103.21.244.0/22",
@@ -13,9 +20,19 @@ pub const CF_RANGES: &[&str] = &[
     "197.234.240.0/22",
     "198.41.128.0/17",
     "162.158.0.0/15",
-    "104.16.0.0/13",
-    "104.24.0.0/14",
-    "172.64.0.0/13",
+    "104.16.0.0/12",
+    "172.64.0.0/17",
+    "172.64.128.0/18",
+    "172.64.192.0/19",
+    "172.64.224.0/22",
+    "172.64.229.0/24",
+    "172.64.230.0/23",
+    "172.64.232.0/21",
+    "172.64.240.0/21",
+    "172.64.248.0/21",
+    "172.65.0.0/16",
+    "172.66.0.0/16",
+    "172.67.0.0/16",
     "131.0.72.0/22",
 ];
 
@@ -94,7 +111,7 @@ pub fn format_ipv4(v: u32) -> String {
 /// - `/20` 及更大：每 8 个 `/24`（2048 地址）取一个
 ///
 /// 依据：同一个 `/24` 内的地址几乎总落在同一个 Cloudflare PoP，不必逐个测。
-/// 全量 15 段共 **762** 个候选（实测约 10–20 秒扫完）。
+/// 全量 25 段共 **768** 个候选（实测约 10–20 秒扫完）。
 pub fn sample_candidates(ranges: &[&str], host: u8) -> Vec<String> {
     let mut out = Vec::new();
     for r in ranges {
@@ -116,7 +133,7 @@ pub fn sample_candidates(ranges: &[&str], host: u8) -> Vec<String> {
     out
 }
 
-/// 默认候选集：全部 15 段，每 /24 一个。
+/// 默认候选集：全部 25 段，每 /24 一个。
 pub fn default_candidates() -> Vec<String> {
     sample_candidates(CF_RANGES, 1)
 }
@@ -165,9 +182,18 @@ mod tests {
     }
 
     #[test]
-    fn candidate_count_is_762() {
-        // 与 PowerShell 原型（cfscan.ps1）的采样规则一致
-        assert_eq!(default_candidates().len(), 762);
+    fn candidate_count_is_768() {
+        // 扩展池 25 段，采样规则与 PowerShell 原型（cfscan.ps1）一致
+        assert_eq!(default_candidates().len(), 768);
+    }
+
+    #[test]
+    fn extended_ranges_are_covered() {
+        let c = default_candidates();
+        assert!(c.contains(&"104.28.0.1".to_string()));
+        assert!(c.contains(&"172.65.0.1".to_string()));
+        assert!(c.contains(&"172.66.0.1".to_string()));
+        assert!(c.contains(&"172.67.0.1".to_string()));
     }
 
     #[test]

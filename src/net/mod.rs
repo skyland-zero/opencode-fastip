@@ -7,5 +7,5 @@ pub mod trace;
 
 pub use ranges::{CF_RANGES, Cidr, default_candidates, format_ipv4, parse_ipv4, sample_candidates};
 pub use tcp::TcpProbe;
-pub use tls::{ProbeError, TlsProbe, client_config};
+pub use tls::{HttpProbe, HttpRequest, ProbeError, TlsProbe, client_config};
 pub use trace::Trace;

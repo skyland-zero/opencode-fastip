@@ -11,6 +11,12 @@
 //!
 //! 退出码：0 成功 · 1 失败（结果仍会写入 result.json）· 2 用法错误
 
+// 由计划任务拉起时不要开控制台窗口；结果一律写 result.json，不靠 stdout。
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -83,8 +89,11 @@ impl Drop for Guard {
 }
 
 fn flush_dns() -> Result<(), String> {
-    let out = Command::new("ipconfig")
-        .arg("/flushdns")
+    let mut cmd = Command::new("ipconfig");
+    cmd.arg("/flushdns");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let out = cmd
         .output()
         .map_err(|e| format!("启动 ipconfig 失败: {e}"))?;
     if out.status.success() {

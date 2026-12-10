@@ -43,12 +43,13 @@ Cloudflare 边缘 IP 优选工具：常驻托盘，定期探测，把 `opencode.
 | [docs/PLAN.md](docs/PLAN.md) | 设计方案：目标、架构、探测流水线、选优算法、提权机制、里程碑、风险 |
 | [docs/STRUCTURE.md](docs/STRUCTURE.md) | 目录结构、模块职责、官方示例对照 |
 | [docs/UI.md](docs/UI.md) | UI 框线图、交互细节、状态变体、布局规范 |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | 决策记录 D1–D19（结论 + 理由 + 否决项） |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | 决策记录 D1–D21（结论 + 理由 + 否决项） |
 | [docs/M0-RESULTS.md](docs/M0-RESULTS.md) | 环境与 spike 实测结果 |
 | [docs/M1-RESULTS.md](docs/M1-RESULTS.md) | 探测引擎实测结果 |
 | [docs/M2-RESULTS.md](docs/M2-RESULTS.md) | 决策器与配置实测结果 |
 | [docs/M3-RESULTS.md](docs/M3-RESULTS.md) | 提权落盘链路实测结果 |
 | [docs/M4-RESULTS.md](docs/M4-RESULTS.md) | UI 实现与两个 NSH 约束 |
+| [docs/PROVIDERS.md](docs/PROVIDERS.md) | 接入 pi / opencode：应用、撤销、模型同步 |
 
 ## 开发
 
@@ -77,7 +78,7 @@ Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolic
 cargo test --test real_chain -- --ignored --nocapture
 
 # 7. 打包（出 zip；装了 Inno Setup 6 后同时出安装包）
-nsh package --target windows
+nsh package --target windows --icon assets/icon.png
 
 # Inno Setup 不在 PATH 里时，打包前先临时加进去：
 #   export PATH="$LOCALAPPDATA/Programs/Inno Setup 6:$PATH"
@@ -104,12 +105,14 @@ nsh package --target windows
 | M5 自启 + 定时 + 日志 | ✅ 定时、日志裁剪、开机自启（接系统登录项，仅打包产物生效） |
 | M6 打包 | 🟡 `nsh package --target windows` 出目录 + zip；安装包需本机装 Inno Setup 6
 
-测试：**106 单测 + 4 端到端 + 2 真实链路 + 5 真实网络（后两者默认忽略）**。
+测试：**208 单测 + 4 端到端 + 8 需真实环境（默认忽略）**。精测已改为多轮 HTTP TTFB / 抖动 / EMA 评分（见 [D25](docs/DECISIONS.md#d25--精测从-tls-排序升级为多轮-http-ttfb--抖动--ema)）。
 
 ## 网关（给 OpenCode Go 订阅做路由组）
 
-随托盘应用一起启动（没有单独的可执行文件），对客户端提供 OpenAI 兼容接口：
-`/v1/models`、`/v1/chat/completions`（含流式）。配置在
+随托盘应用一起启动（没有单独的可执行文件），对客户端提供三种**原样转发**入口：
+`GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses`、
+`POST /v1/messages`（均含流式）。调用方用哪种格式，就转发到上游同协议；
+`protocol_priority` 只影响 `/v1/models` 里的展示，不决定转发路径（见 [D27](docs/DECISIONS.md#d27--多入口原样转发调用方选格式网关不猜协议)）。配置在
 `%LOCALAPPDATA%\opencode-fastip\gateway.json`：
 
 ```json
@@ -118,6 +121,7 @@ nsh package --target windows
   "listen": "127.0.0.1:8787",
   "api_key": "",
   "provider": "laputa",
+  "protocol_priority": ["chat-completions", "responses", "messages"],
   "upstream_base": "https://opencode.ai/zen/go/v1",
   "upstream_key": "oc_sk_...",
   "proxy": {
@@ -126,9 +130,10 @@ nsh package --target windows
     "models": {}
   },
   "groups": [
-    { "id": "free", "name": "Auto Free", "members": ["free:*"], "routing": "free-cheap", "stays": "session" },
-    { "id": "deepseek", "name": "DeepSeek", "members": ["*deepseek*"], "routing": "cheap", "stays": "session" }
-  ]
+    { "id": "free", "name": "Auto Free", "enabled": true, "members": ["free:*"], "routing": "free-cheap", "stays": "session" },
+    { "id": "deepseek-flash", "name": "DeepSeek Flash", "enabled": true, "members": ["deepseek-v4.1-flash"], "routing": "order", "stays": "session" }
+  ],
+  "enabled_models": ["gpt-6-luna"]
 }
 ```
 
@@ -137,10 +142,29 @@ nsh package --target windows
   下走 `proxy.url`；其它直连。也可用 `proxy.models` 按模型或 `group/<id>` 覆盖成 `proxy` / `direct`。
 - **组**：`members` 可以是模型 id、glob（`*deepseek*`）或免费规则（`free:*`），
   模式每次按当前目录展开，上游新增的模型自动进来。
+- **对下游提供什么**：`groups[].enabled`（默认 true）与 `enabled_models`（直连模型白名单）。
+  `/v1/models` 只列启用的组与模型，未启用的组/模型直接请求返回 404；接入页的模型清单也来自这里。
 - **选路**：`order`、`free`、`free-cheap`、`expiring`、`cheap`、`rotate`、`weight`、`manual` 已实现；
   `smart`/`fast` 暂按 `order`。首选不可用（429/5xx/403）时自动换下一个成员。
+- **协议**：每个模型按 `protocol_priority` 选它支持的第一个协议转发（以目录里的 `api`
+  base_url 为准；没有协议信息时用 `chat-completions`）。请求体按客户端发来的形状原样转发，
+  **不做协议转换**（chat ↔ responses / messages，见 `docs/DECISIONS.md` D20）。
 - 客户端（opencode）把 provider 的 `baseURL` 指向 `http://127.0.0.1:8787/v1`，
-  provider id 用 `provider` 字段的值（默认 `laputa`），模型填 `laputa/free`、`laputa/deepseek` 或上游模型 id。
+  provider id 用 `provider` 字段的值（默认 `laputa`），模型填 `laputa/free`、`laputa/deepseek-flash` 或上游模型 id。
+
+## 接入 pi / opencode
+
+「接入」页把本地网关写进客户端配置，一键应用、一键撤销：
+
+- **pi**：`models.json` 的 `providers.<id>`；`settings.json` 的 `defaultProvider` / `defaultModel`，
+  `enabledModels` 已非空时把网关模型全部并进去（缺省 = 全部模型，不创建）
+- **opencode**：`opencode.json` 的 `providers.<id>` 与顶层 `model`
+- 模型默认勾选网关启用的全部条目（路由组 + `enabled_models`）；`group/free` 在网关侧动态展开成员，成员变化不用重写客户端
+- 撤销按 JSON 指针逆向，只撤自己写的字段；文件被改过时可「跳过冲突」或「整份恢复」
+- 每个目标只保留一份当前接入记录，重复应用仍回到第一次接入前
+- 网关启动时与定时刷新上游目录；免费模型有变化时自动重新展开分组并同步已接入的配置
+
+详见 [docs/PROVIDERS.md](docs/PROVIDERS.md)。
 
 ## 排障
 

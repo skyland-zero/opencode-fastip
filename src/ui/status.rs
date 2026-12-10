@@ -1,6 +1,6 @@
 //! 优选页：动作、当前生效、候选表与优选器设置。
 
-use nsh_base::theme;
+use nsh_base::{progress, theme};
 use nsh_core::prelude::*;
 
 use super::state::{fmt_mmss, AppState, Phase};
@@ -19,8 +19,10 @@ pub fn page(st: AppState) -> View {
                 .p(px(16.0))
                 .gap(px(12.0))
                 .child(action_row(st.clone()))
+                .child(progress_card(st.clone()))
                 .child(current_card(st.clone()))
                 .child(candidates_section(s.clone()))
+                .child(api_section(st.clone()))
                 .child(probe_section(st.clone()))
                 .child(domains_section(st.clone()))
                 .child(colos_section(st.clone()))
@@ -37,6 +39,134 @@ pub fn phase_color(phase: &Phase) -> AdaptiveColor {
         Phase::Paused => w::warning(),
         Phase::Error(_) => w::danger(),
     }
+}
+
+/// 检测进度：阶段、当前 IP、完成数、进度条。
+fn progress_card(st: AppState) -> View {
+    let cond = st.clone();
+    view().w_full().child(when(
+        move || cond.phase.get().is_busy() && cond.progress.get().is_some(),
+        {
+            let s_stage = st.clone();
+            let s_count = st.clone();
+            let s_bar = st.clone();
+            let s_ip = st.clone();
+            let s_detail = st.clone();
+            move || {
+                w::card()
+                    .child(w::section("检测进度"))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(w::badge(
+                                move || {
+                                    s_stage
+                                        .progress
+                                        .get()
+                                        .map(|p| p.stage.label().to_string())
+                                        .unwrap_or_default()
+                                },
+                                w::accent(),
+                            ))
+                            .child(
+                                text(move || match s_count.progress.get() {
+                                    Some(p) if p.total > 0 => {
+                                        format!("{}/{} · {}%", p.done, p.total, p.pct())
+                                    }
+                                    Some(_) => "准备中".to_string(),
+                                    None => String::new(),
+                                })
+                                .text_size(px(13.0)),
+                            ),
+                    )
+                    .child(
+                        progress()
+                            .value(move || {
+                                s_bar
+                                    .progress
+                                    .get()
+                                    .map(|p| p.pct() as f32)
+                                    .unwrap_or(0.0)
+                            })
+                            .w_full()
+                            .track_style(|s| s.h(px(8.0)).rounded_full().overflow_hidden())
+                            .track_class("bg-border")
+                            .indicator_style(|s| s.h_full().rounded_full())
+                            .indicator_class("bg-primary"),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(w::mono(
+                                move || {
+                                    s_ip
+                                        .progress
+                                        .get()
+                                        .map(|p| if p.ip.is_empty() { "—".to_string() } else { p.ip })
+                                        .unwrap_or_default()
+                                },
+                                13.0,
+                            ))
+                            .child(w::muted(move || {
+                                s_detail
+                                    .progress
+                                    .get()
+                                    .map(|p| {
+                                        if p.detail.is_empty() {
+                                            format!("{}%", p.pct())
+                                        } else {
+                                            format!("{}% · {}", p.pct(), p.detail)
+                                        }
+                                    })
+                                    .unwrap_or_default()
+                            })),
+                    )
+            }
+        },
+    ))
+}
+
+/// 前 5 名的真实 API 延迟（`models` + 最终免费模型校验）。
+fn api_section(st: AppState) -> View {
+    let s = st.clone();
+    view().w_full().child(when(
+        move || !s.api_rows.get().is_empty(),
+        {
+            let s = st.clone();
+            move || {
+                let mut rows = Vec::new();
+                for a in s.api_rows.get() {
+                    let label = a.ip.clone();
+                    let models = a
+                        .models_ms
+                        .map(|v| format!("{v} ms"))
+                        .unwrap_or_else(|| "—".to_string());
+                    let chat = a
+                        .chat_ms
+                        .map(|v| format!("{} · {} ms", a.chat_status.unwrap_or(0), v))
+                        .unwrap_or_else(|| "—".to_string());
+                    let note = if a.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · {}", a.note)
+                    };
+                    rows.push(w::kv(
+                        label,
+                        format!("models {models} · chat {chat}{note}"),
+                    ));
+                }
+                w::card()
+                    .child(w::section("API 延迟（前 5 名）"))
+                    .children(rows)
+            }
+        },
+    ))
 }
 
 /// 主卡片：当前生效的 IP。
@@ -143,7 +273,7 @@ fn proxy_banner(st: AppState) -> impl IntoElement {
 }
 
 /// 三个动作按钮。
-pub fn action_row(st: AppState) -> View {
+fn action_row(st: AppState) -> View {
     view()
         .w_full()
         .flex_row()
@@ -214,7 +344,9 @@ fn candidates_section(st: AppState) -> View {
                 .items_center()
                 .justify_between()
                 .child(w::section(move || format!("候选 ({})", s.candidates.get().len())))
-                .child(w::footnote("按 TLS 升序")),
+                .child(w::footnote(
+                    "按综合分升序（网络30% · API30% · 模型40%）",
+                )),
         )
         .child(
             w::panel()
@@ -283,7 +415,7 @@ fn header_row() -> View {
         ))
         .child(cell("机房", 44.0, false))
         .child(cell("TCP", 44.0, true))
-        .child(cell("TLS", 44.0, true))
+        .child(cell("综合", 44.0, true))
         .child(cell("", 40.0, false))
 }
 
@@ -313,7 +445,7 @@ fn row(sample: Sample, current_ip: Option<String>) -> View {
             ),
         )
         .child(view().w(px(44.0)).items_end().child(
-            text(format!("{}", sample.tls_ms))
+            text(format!("{}", sample.rank_ms()))
                 .text_size(px(12.0))
                 .text_color(if is_current {
                     w::success()
@@ -334,83 +466,53 @@ fn row(sample: Sample, current_ip: Option<String>) -> View {
 fn probe_section(st: AppState) -> View {
     let s = st.clone();
     let s2 = st.clone();
-    w::card()
-        .child(w::section("检测"))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .child(text("检测周期").text_size(px(13.0)))
-                .child(
-                    view()
-                        .flex_row()
-                        .gap(px(6.0))
-                        .children([10u32, 30, 60].map(|m| {
-                            let s3 = s2.clone();
-                            let active = {
-                                let s4 = s2.clone();
-                                move || s4.config.get().interval_minutes == m
-                            };
-                            interval_button(m, active, move || {
-                                let mut cfg = s3.config.get();
-                                cfg.interval_minutes = m;
-                                s3.save_config(cfg);
-                            })
-                        })),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .child(
-                    view()
-                        .gap(px(2.0))
-                        .child(text("守护模式").text_size(px(13.0)))
-                        .child(w::footnote("自动应用最优结果")),
-                )
-                .child({
-                    let s5 = s.clone();
-                    let on = {
-                        let s6 = s5.clone();
-                        move || s6.config.get().guard_mode
-                    };
-                    w::switch_pill(on, st.animates(), move || {
-                        let mut cfg = s5.config.get();
-                        cfg.guard_mode = !cfg.guard_mode;
-                        s5.save_config(cfg);
-                    })
-                }),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .child(
-                    view()
-                        .gap(px(2.0))
-                        .child(text("手动应用前确认").text_size(px(13.0)))
-                        .child(w::footnote("自动定时路径不弹确认")),
-                )
-                .child({
-                    let s6 = st.clone();
-                    let on = {
-                        let s7 = s6.clone();
-                        move || s7.config.get().confirm_before_apply
-                    };
-                    w::switch_pill(on, st.animates(), move || {
-                        let mut cfg = s6.config.get();
-                        cfg.confirm_before_apply = !cfg.confirm_before_apply;
-                        s6.save_config(cfg);
-                    })
-                }),
-        )
+    w::group(
+        "检测",
+        vec![
+            w::row("检测周期", "自动检测并应用的间隔", {
+                let s3 = s2.clone();
+                view()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .children([10u32, 30, 60].map(|m| {
+                        let s4 = s3.clone();
+                        let active = {
+                            let s5 = s3.clone();
+                            move || s5.config.get().interval_minutes == m
+                        };
+                        interval_button(m, active, move || {
+                            let mut cfg = s4.config.get();
+                            cfg.interval_minutes = m;
+                            s4.save_config(cfg);
+                        })
+                    }))
+            }),
+            w::row("守护模式", "自动应用最优结果", {
+                let s5 = s.clone();
+                let on = {
+                    let s6 = s5.clone();
+                    move || s6.config.get().guard_mode
+                };
+                w::switch_pill(on, st.animates(), move || {
+                    let mut cfg = s5.config.get();
+                    cfg.guard_mode = !cfg.guard_mode;
+                    s5.save_config(cfg);
+                })
+            }),
+            w::row("手动应用前确认", "自动定时路径不弹确认", {
+                let s6 = st.clone();
+                let on = {
+                    let s7 = s6.clone();
+                    move || s7.config.get().confirm_before_apply
+                };
+                w::switch_pill(on, st.animates(), move || {
+                    let mut cfg = s6.config.get();
+                    cfg.confirm_before_apply = !cfg.confirm_before_apply;
+                    s6.save_config(cfg);
+                })
+            }),
+        ],
+    )
 }
 
 fn interval_button(
@@ -441,15 +543,15 @@ fn interval_button(
 // ------------------------------------------------------------ 域名
 
 fn domains_section(st: AppState) -> View {
-    let t = theme();
+    let border = theme().border;
     let s = st.clone();
     let s_add = st.clone();
-    w::card()
+    view()
+        .w_full()
+        .gap(px(8.0))
         .child(w::section("目标域名"))
         .child(
-            view()
-                .w_full()
-                .gap(px(4.0))
+            w::panel()
                 .child(each(
                     move || s.config.get().hosts_entries,
                     |d: &String| d.clone(),
@@ -460,75 +562,64 @@ fn domains_section(st: AppState) -> View {
                             let s3 = s2.clone();
                             view()
                                 .w_full()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .py(px(4.0))
-                                .child(w::mono(name.clone(), 13.0))
-                                .child(
-                                    w::ghost_button("✕").on_press(move || {
-                                        let mut cfg = s3.config.get();
-                                        cfg.hosts_entries.retain(|d| d != &name);
-                                        if cfg.hosts_entries.is_empty() {
-                                            s3.log(
-                                                crate::log::Level::Skip,
-                                                crate::log::Action::Config,
-                                                "至少要留一个域名",
-                                            );
-                                            return;
-                                        }
-                                        s3.save_config(cfg);
-                                    })
-                                    .px(px(8.0))
-                                    .py(px(2.0)),
-                                )
+                                .px(px(14.0))
+                                .border_b_1()
+                                .border_color(border)
+                                .child(w::row_short(
+                                    name.clone(),
+                                    w::ghost_button("✕")
+                                        .on_press(move || {
+                                            let mut cfg = s3.config.get();
+                                            cfg.hosts_entries.retain(|d| d != &name);
+                                            if cfg.hosts_entries.is_empty() {
+                                                s3.log(
+                                                    crate::log::Level::Skip,
+                                                    crate::log::Action::Config,
+                                                    "至少要留一个域名",
+                                                );
+                                                return;
+                                            }
+                                            s3.save_config(cfg);
+                                        })
+                                        .px(px(8.0))
+                                        .py(px(2.0)),
+                                ))
                         }
                     },
                 ))
-                .child(
+                .child(view().w_full().px(px(14.0)).py(px(8.0)).child(
                     w::ghost_button("＋ 添加域名").on_press(move || {
-                        let s5 = s_add.clone();
-                        spawn(async move {
-                            let r = nsh_base::alert_dialog()
-                                .title("添加域名")
-                                .description("只写域名，例如 api2.opencode.ai")
-                                .input(nsh_base::AlertDialogInput::new().placeholder("域名"))
-                                .action("ok", "添加")
-                                .cancel("cancel", "取消")
-                                .show()
-                                .await;
-                            if let Ok(r) = r
-                                && r.action.as_deref() == Some("ok")
-                            {
-                                let mut cfg = s5.config.get();
-                                if let Some(v) = r.value {
-                                    let d = v.trim().to_ascii_lowercase();
-                                    if !d.is_empty() && !cfg.hosts_entries.contains(&d) {
-                                        cfg.hosts_entries.push(d);
-                                        s5.save_config(cfg);
-                                    }
-                                }
-                            }
-                        });
+                        super::prompt::open(
+                            &s_add,
+                            super::prompt::Prompt {
+                                title: "添加域名",
+                                desc: "只写域名，例如 api2.opencode.ai",
+                                placeholder: "域名",
+                                initial: String::new(),
+                                secret: false,
+                                target: String::new(),
+                                action: super::prompt::PromptKind::AddDomain,
+                            },
+                        );
                     }),
-                )
-                .child(w::footnote("改这里等于改 hosts 里写哪些域名")),
+                )),
         )
-        .border_color(t.border)
+        .child(w::footnote("改这里等于改 hosts 里写哪些域名"))
 }
 
 // ------------------------------------------------------------ 机房
 
 fn colos_section(st: AppState) -> View {
+    let border = theme().border;
     let s = st.clone();
     let s_hist = st.clone();
     let s_add = st.clone();
-    w::card()
+    view()
+        .w_full()
+        .gap(px(8.0))
         .child(w::section("机房优选（优先级从上到下）"))
         .child(
-            view()
-                .w_full()
-                .gap(px(4.0))
+            w::panel()
                 .child(each(
                     move || s.config.get().colos,
                     |c: &String| c.clone(),
@@ -543,84 +634,73 @@ fn colos_section(st: AppState) -> View {
                             let s_hist2 = s_hist.clone();
                             view()
                                 .w_full()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .py(px(4.0))
-                                .child(w::footnote(format!("{}", pos + 1)))
-                                .child(view().w(px(48.0)).child(w::badge(name.clone(), w::accent())))
-                                .child(
+                                .px(px(14.0))
+                                .border_b_1()
+                                .border_color(border)
+                                .child(w::row(
+                                    format!("{}. {}", pos + 1, name),
+                                    colo_status(&s_hist2, &name),
                                     view()
-                                        .flex_1()
-                                        .child(w::footnote(colo_status(&s_hist2, &name))),
-                                )
-                                .child(
-                                    w::ghost_button("↑")
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .on_press(move || {
-                                            let mut cfg = s_up.config.get();
-                                            if pos > 0 {
-                                                cfg.colos.swap(pos, pos - 1);
-                                                s_up.save_config(cfg);
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    w::ghost_button("↓")
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .on_press(move || {
-                                            let mut cfg = s_dn.config.get();
-                                            if pos + 1 < cfg.colos.len() {
-                                                cfg.colos.swap(pos, pos + 1);
-                                                s_dn.save_config(cfg);
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    w::ghost_button("✕")
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .on_press(move || {
-                                            let mut cfg = s_rm.config.get();
-                                            cfg.colos.retain(|c| c != &name);
-                                            s_rm.save_config(cfg);
-                                        }),
-                                )
+                                        .flex_row()
+                                        .gap(px(4.0))
+                                        .child(
+                                            w::ghost_button("↑")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .on_press(move || {
+                                                    let mut cfg = s_up.config.get();
+                                                    if pos > 0 {
+                                                        cfg.colos.swap(pos, pos - 1);
+                                                        s_up.save_config(cfg);
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            w::ghost_button("↓")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .on_press(move || {
+                                                    let mut cfg = s_dn.config.get();
+                                                    if pos + 1 < cfg.colos.len() {
+                                                        cfg.colos.swap(pos, pos + 1);
+                                                        s_dn.save_config(cfg);
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            w::ghost_button("✕")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .on_press(move || {
+                                                    let mut cfg = s_rm.config.get();
+                                                    cfg.colos.retain(|c| c != &name);
+                                                    s_rm.save_config(cfg);
+                                                }),
+                                        ),
+                                ))
                         }
                     },
                 ))
-                .child(w::ghost_button("＋ 添加机房").on_press(move || {
-                    let s6 = s_add.clone();
-                    spawn(async move {
-                        let r = nsh_base::alert_dialog()
-                            .title("添加机房")
-                            .description("三字母机房码，例如 KIX / BKK / SYD")
-                            .input(nsh_base::AlertDialogInput::new().placeholder("SIN"))
-                            .action("ok", "添加")
-                            .cancel("cancel", "取消")
-                            .show()
-                            .await;
-                        if let Ok(r) = r
-                            && r.action.as_deref() == Some("ok")
-                            && let Some(v) = r.value
-                        {
-                            let code = v.trim().to_ascii_uppercase();
-                            if code.len() == 3 && code.chars().all(|c| c.is_ascii_uppercase()) {
-                                let mut cfg = s6.config.get();
-                                if !cfg.colos.contains(&code) {
-                                    cfg.colos.push(code);
-                                    s6.save_config(cfg);
-                                }
-                            }
-                        }
-                    });
-                }))
-                .child(w::footnote(
-                    "本轮没有任何节点落地的机房会标 ⚠（不是你写错了，是这条线路到不了）",
+                .child(view().w_full().px(px(14.0)).py(px(8.0)).child(
+                    w::ghost_button("＋ 添加机房").on_press(move || {
+                        super::prompt::open(
+                            &s_add,
+                            super::prompt::Prompt {
+                                title: "添加机房",
+                                desc: "三字母机房码，例如 KIX / BKK / SYD",
+                                placeholder: "SIN",
+                                initial: String::new(),
+                                secret: false,
+                                target: String::new(),
+                                action: super::prompt::PromptKind::AddColo,
+                            },
+                        );
+                    }),
                 )),
         )
+        .child(w::footnote(
+            "本轮没有任何节点落地的机房会标 ⚠（不是你写错了，是这条线路到不了）",
+        ))
 }
 
 fn colo_status(st: &AppState, code: &str) -> String {
@@ -636,25 +716,31 @@ fn colo_status(st: &AppState, code: &str) -> String {
 // ------------------------------------------------------------ 阈值
 
 fn threshold_section(st: AppState) -> View {
-    let s = st.clone();
-    w::card()
-        .child(w::section("切换阈值"))
-        .child(w::kv(
-            "明显更优才切换",
-            move || format!("{:.0}%", s.config.get().switch_ratio * 100.0),
-        ))
-        .child(w::kv(
-            "至少快",
-            move || format!("{} ms", s.config.get().switch_min_ms),
-        ))
-        .child(w::kv(
-            "最短切换间隔",
-            move || format!("{} 分钟", s.config.get().min_switch_interval_minutes),
-        ))
-        .child(w::kv(
-            "劣化判定",
-            move || format!("> {} ms 连续 {} 次", s.config.get().degrade_ms, s.config.get().consecutive_bad),
-        ))
+    let s1 = st.clone();
+    let s2 = st.clone();
+    let s3 = st.clone();
+    let s4 = st.clone();
+    w::group(
+        "切换阈值",
+        vec![
+            w::value_row("明显更优才切换", move || {
+                format!("{:.0}%", s1.config.get().switch_ratio * 100.0)
+            }),
+            w::value_row("至少快", move || {
+                format!("{} ms", s2.config.get().switch_min_ms)
+            }),
+            w::value_row("最短切换间隔", move || {
+                format!("{} 分钟", s3.config.get().min_switch_interval_minutes)
+            }),
+            w::value_row("劣化判定", move || {
+                format!(
+                    "> {} ms 连续 {} 次",
+                    s4.config.get().degrade_ms,
+                    s4.config.get().consecutive_bad
+                )
+            }),
+        ],
+    )
 }
 
 /// 页脚状态栏：运行阶段与倒计时 + 提权状态 + 版本（所有页面共用）。

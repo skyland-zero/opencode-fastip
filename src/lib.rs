@@ -11,6 +11,7 @@ pub mod hosts;
 pub mod log;
 pub mod net;
 pub mod probe;
+pub mod providers;
 pub mod ui;
 
 pub use ui::App;

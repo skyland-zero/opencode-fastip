@@ -100,6 +100,17 @@ pub fn accent() -> AdaptiveColor {
     theme().primary
 }
 
+/// 弹窗底色：`card` 是给 Mica 用的半透明玻璃层，弹窗里要先垫一层
+/// 不透明的背景，否则底层页面会透过来。
+pub fn modal_bg() -> AdaptiveColor {
+    let t = theme();
+    let base = t.background.map(|c| c.alpha(1.0));
+    AdaptiveColor {
+        light: base.light.blend(t.card.light),
+        dark: base.dark.blend(t.card.dark),
+    }
+}
+
 /// 一行「标签 —— 值」。
 pub fn kv(
     label: impl IntoReactive<SharedString>,
@@ -118,6 +129,78 @@ pub fn kv(
                 .text_size(px(13.0))
                 .text_color(t.muted_foreground),
         )
+}
+
+/// 一组设置：卡片外的分组标题 + 一张行间带分隔线的卡片。
+pub fn group(title: impl IntoReactive<SharedString>, rows: Vec<View>) -> View {
+    let border = theme().border;
+    let last = rows.len().saturating_sub(1);
+    view()
+        .w_full()
+        .gap(px(8.0))
+        .child(section(title))
+        .child(
+            panel().children(rows.into_iter().enumerate().map(move |(i, row)| {
+                view()
+                    .w_full()
+                    .px(px(14.0))
+                    .when(i < last, |v| v.border_b_1().border_color(border))
+                    .child(row)
+            })),
+        )
+}
+
+/// 一行设置：左边标题与说明，右边控件。
+pub fn row(
+    title: impl IntoReactive<SharedString>,
+    desc: impl IntoReactive<SharedString>,
+    control: impl IntoElement,
+) -> View {
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .py(px(12.0))
+        .child(
+            view()
+                .flex_1()
+                .gap(px(2.0))
+                .child(text(title).text_size(px(13.0)))
+                .child(footnote(desc)),
+        )
+        .child(control)
+}
+
+/// 一行只有标题与控件。
+pub fn row_short(title: impl IntoReactive<SharedString>, control: impl IntoElement) -> View {
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .py(px(12.0))
+        .child(text(title).text_size(px(13.0)))
+        .child(control)
+}
+
+/// 一行只读值（标签在左、值在右）。
+pub fn value_row(
+    label: impl IntoReactive<SharedString>,
+    value: impl IntoReactive<SharedString>,
+) -> View {
+    let muted = theme().muted_foreground;
+    view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .py(px(10.0))
+        .child(text(label).text_size(px(13.0)))
+        .child(text(value).text_size(px(13.0)).text_color(muted))
 }
 
 /// 分隔线。

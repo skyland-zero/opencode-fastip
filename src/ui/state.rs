@@ -4,16 +4,20 @@
 //! 便于单测；只有真正触发探测/应用的函数才碰信号与线程。
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use nsh_core::prelude::*;
 
 use crate::config::{self, Config};
-use crate::decide::{self, Current, Decision};
+use crate::decide::{self, Current, Decision, KeepReason};
 use crate::gateway::config::GatewayConfig;
 use crate::hosts::{self, apply::ApplyError, elevate};
 use crate::log::{Action, Level, LogBuffer, LogLine};
-use crate::probe::{self, ProbeConfig, Report, Sample};
+use crate::probe::{self, ApiResult, ProbeConfig, Progress, ProgressStage, Report, Sample};
+use crate::providers::{
+    self, Target, TargetStatus, models::GatewayModel, settings::IntegrationSettings,
+};
 
 /// 日志上限（环形）。
 pub const LOG_CAP: usize = 500;
@@ -26,15 +30,17 @@ pub enum Tab {
     Overview,
     Ip,
     Gateway,
+    Providers,
     Logs,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Overview,
         Self::Ip,
         Self::Gateway,
+        Self::Providers,
         Self::Logs,
         Self::Settings,
     ];
@@ -52,6 +58,7 @@ impl Tab {
             Self::Overview => "概览",
             Self::Ip => "优选",
             Self::Gateway => "网关",
+            Self::Providers => "接入",
             Self::Logs => "日志",
             Self::Settings => "设置",
         }
@@ -99,6 +106,12 @@ pub struct CurrentInfo {
     pub colo: Option<String>,
     /// TLS 耗时（同上）。
     pub tls_ms: Option<u32>,
+    /// 平滑后的网络分（同上）。
+    pub score_ms: Option<u32>,
+    /// 统一排序分（网络 / API / 模型），与候选表同一口径。
+    pub rank_ms: Option<u32>,
+    /// 多轮 TTFB 极差（同上）。
+    pub jitter_ms: Option<u32>,
     /// 上次写入时间（Unix ms）。
     pub applied_at_ms: Option<u64>,
 }
@@ -127,6 +140,8 @@ pub struct Summary {
     pub qualified: usize,
     pub coarse_ms: u64,
     pub fine_ms: u64,
+    pub api_ms: u64,
+    pub api_rows: Vec<ApiResult>,
     pub colo_hist: Vec<(String, usize)>,
     pub at_ms: u64,
 }
@@ -141,6 +156,8 @@ impl Summary {
             qualified: r.samples.len(),
             coarse_ms: r.coarse_elapsed.as_millis() as u64,
             fine_ms: r.fine_elapsed.as_millis() as u64,
+            api_ms: r.api_elapsed.as_millis() as u64,
+            api_rows: r.api.clone(),
             colo_hist: r.colo_histogram.clone(),
             at_ms: crate::log::now_ms(),
         }
@@ -152,6 +169,28 @@ impl Summary {
             "{} 候选 → 可达 {} → 精测 {} → 合格 {}",
             self.candidates, self.reachable, self.fine_attempted, self.qualified
         )
+    }
+
+    /// `API 前 5 名 312ms / 480ms / …`
+    pub fn api_line(&self) -> String {
+        if self.api_rows.is_empty() {
+            return "API 探测未启用".to_string();
+        }
+        let rows = self
+            .api_rows
+            .iter()
+            .map(|a| {
+                format!(
+                    "{} {}",
+                    a.ip,
+                    a.models_ms
+                        .map(|v| format!("{v}ms"))
+                        .unwrap_or_else(|| "失败".to_string())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" / ");
+        format!("API 探测 {rows}（{} ms）", self.api_ms)
     }
 
     /// `SIN 15 · NRT 1`
@@ -255,8 +294,8 @@ pub fn hosts_mtime_ms() -> Option<u64> {
         .map(|d| d.as_millis() as u64)
 }
 
-/// 配置 → 探测参数。
-pub fn probe_config(cfg: &Config) -> ProbeConfig {
+/// 配置 → 探测参数（key 从 gateway.json 读，不另存一份）。
+pub fn probe_config(cfg: &Config, gateway: &GatewayConfig) -> ProbeConfig {
     ProbeConfig {
         sni: cfg.probe_domain.clone(),
         path: "/cdn-cgi/trace".to_string(),
@@ -265,7 +304,14 @@ pub fn probe_config(cfg: &Config) -> ProbeConfig {
         workers: cfg.coarse_concurrency,
         fine_top_k: cfg.fine_top_k,
         colos: cfg.colos.clone(),
-        max_tls_ms: cfg.max_tls_ms,
+        max_ttfb_ms: cfg.max_ttfb_ms,
+        rounds: cfg.probe_rounds,
+        ema_alpha: cfg.ema_alpha,
+        max_jitter_ms: cfg.max_jitter_ms,
+        api_key: gateway.upstream_key.clone(),
+        api_model: cfg.api_probe_model.clone(),
+        api_top_k: cfg.api_top_k,
+        api_rounds: cfg.api_rounds,
     }
 }
 
@@ -287,10 +333,22 @@ pub struct AppState {
     pub current: Signal<Option<CurrentInfo>>,
     pub candidates: Signal<Vec<Sample>>,
     pub summary: Signal<Option<Summary>>,
+    /// 当前探测阶段 / 已完成数 / 正在测的 IP。
+    pub progress: Signal<Option<Progress>>,
+    /// 前 5 名的真实 API 延迟结果。
+    pub api_rows: Signal<Vec<ApiResult>>,
     pub proxy: Signal<Option<String>>,
     pub config: Signal<Config>,
     /// 网关配置（`gateway.json`）。
     pub gateway: Signal<GatewayConfig>,
+    /// 接入设置（`integration.json`）。
+    pub integration: Signal<IntegrationSettings>,
+    /// 当前查看的接入目标。
+    pub provider_target: Signal<Target>,
+    /// 网关能提供的模型（组 + 目录）。
+    pub provider_models: Signal<Vec<GatewayModel>>,
+    /// 两个目标的现场状态（按 [`Target::ALL`] 顺序）。
+    pub provider_status: Signal<Vec<TargetStatus>>,
     pub logs: Signal<Vec<LogLine>>,
     pub log_level: Signal<Option<Level>>,
     pub log_action: Signal<Option<Action>>,
@@ -306,6 +364,14 @@ pub struct AppState {
     pub breath: AnimatedValue,
     /// 页面滑入的水平位移（pt），切换后归零。
     pub page_slide: AnimatedValue,
+    /// 路由组/直连模型选择器打开时的目标（`None` = 关闭）。
+    pub picker_target: Signal<Option<super::picker::PickerTarget>>,
+    /// 选择器里的模型（打开时从订阅目录缓存读）。
+    pub picker_models: Signal<Vec<crate::gateway::catalog::ModelEntry>>,
+    /// 应用内文本输入弹窗。
+    pub prompt: Signal<Option<super::prompt::Prompt>>,
+    /// 弹窗输入框的当前文本。
+    pub prompt_text: Signal<String>,
     /// 概览路由动画的进度（0..1 循环）。
     pub route_t: AnimatedValue,
     /// 路由画布尺寸（`on_layout` 写入，绘制时读）。
@@ -313,6 +379,9 @@ pub struct AppState {
     buf: Stored<LogBuffer>,
     next_probe_at: Stored<u64>,
     consecutive_bad: Stored<u32>,
+    consecutive_better: Stored<u32>,
+    /// 已处理到的目录变化标记。
+    catalog_sync_at: Stored<u64>,
     breathing: Stored<bool>,
     route_running: Stored<bool>,
 }
@@ -328,8 +397,23 @@ impl AppState {
             ip,
             colo: None,
             tls_ms: None,
+            score_ms: None,
+            rank_ms: None,
+            jitter_ms: None,
             applied_at_ms: hosts_mtime_ms(),
         });
+
+        let mut gateway = GatewayConfig::load_or_create();
+        let catalog = crate::gateway::catalog::Catalog::load_cached().unwrap_or_default();
+        let mut free_expanded = false;
+        for g in gateway.groups.iter_mut() {
+            free_expanded |= crate::gateway::group::expand_free(g, &catalog);
+        }
+        if free_expanded {
+            let _ = gateway.save();
+        }
+        let provider_models = providers::models::gateway_models(&gateway, &catalog);
+        let provider_status = providers::status_all(&gateway);
 
         let s = Self {
             tab: signal(Tab::Overview),
@@ -337,9 +421,15 @@ impl AppState {
             current: signal(current),
             candidates: signal(Vec::new()),
             summary: signal(None),
+            progress: signal(None),
+            api_rows: signal(Vec::new()),
             proxy: signal(None),
             config: signal(cfg.clone()),
-            gateway: signal(GatewayConfig::load_or_create()),
+            gateway: signal(gateway),
+            integration: signal(IntegrationSettings::load_or_create()),
+            provider_target: signal(Target::Pi),
+            provider_models: signal(provider_models),
+            provider_status: signal(provider_status),
             logs: signal(Vec::new()),
             log_level: signal(None),
             log_action: signal(None),
@@ -351,11 +441,17 @@ impl AppState {
             advanced_open: signal(false),
             breath: animated_value(1.0),
             page_slide: animated_value(0.0),
+            picker_target: signal(None),
+            picker_models: signal(Vec::new()),
+            prompt: signal(None),
+            prompt_text: signal(String::new()),
             route_t: animated_value(0.0),
             route_canvas: signal((0.0, 0.0)),
             buf: stored(LogBuffer::new(LOG_CAP)),
             next_probe_at: stored(crate::log::now_ms() + 5_000),
             consecutive_bad: stored(0),
+            consecutive_better: stored(0),
+            catalog_sync_at: stored(0),
             breathing: stored(false),
             route_running: stored(false),
         };
@@ -367,6 +463,13 @@ impl AppState {
                 Level::Info,
                 Action::System,
                 format!("启动 · 配置 {}", Config::path().display()),
+            );
+        }
+        if free_expanded {
+            s.log(
+                Level::Info,
+                Action::Config,
+                "free 分组已按目录展开成具体模型",
             );
         }
         // 按保留天数裁剪导出的日志
@@ -502,6 +605,13 @@ impl AppState {
     /// 保存网关配置；网关没在跑时顺手启动，已在跑则等重启生效。
     pub fn save_gateway(&self, mut cfg: GatewayConfig) {
         let fixed = cfg.sanitize();
+        if self.expand_free_groups(&mut cfg) {
+            self.log(
+                Level::Info,
+                Action::Config,
+                "free 分组已按目录展开成具体模型",
+            );
+        }
         if let Err(e) = cfg.save() {
             self.log(Level::Error, Action::Config, format!("保存网关配置失败: {e}"));
             return;
@@ -515,6 +625,8 @@ impl AppState {
         }
         let running = crate::gateway::started();
         self.gateway.set(cfg);
+        self.refresh_provider_models();
+        self.refresh_provider_status();
         self.log(Level::Info, Action::Config, "网关配置已保存");
         if running {
             self.log(Level::Skip, Action::Config, "网关已在运行，改动重启应用后生效");
@@ -534,6 +646,284 @@ impl AppState {
                 "网关未启动（开关关闭或未填 key）"
             },
         );
+    }
+
+    // ------------------------------------------------------------ 接入
+
+    /// 当前目标的接入选项。
+    pub fn provider_settings(&self) -> crate::providers::settings::TargetSettings {
+        self.integration
+            .get()
+            .get(self.provider_target.get())
+            .clone()
+    }
+
+    /// 当前目标生效的默认模型。
+    pub fn provider_default(&self) -> String {
+        self.provider_settings()
+            .resolve_default(&self.provider_models.get())
+    }
+
+    pub fn save_integration(&self, cfg: IntegrationSettings) {
+        if let Err(e) = cfg.save() {
+            self.log(Level::Error, Action::Config, format!("保存接入设置失败: {e}"));
+            return;
+        }
+        self.integration.set(cfg);
+    }
+
+    pub fn toggle_provider_model(&self, id: &str) {
+        let target = self.provider_target.get();
+        let all = self.provider_models.get();
+        let mut cfg = self.integration.get();
+        cfg.get_mut(target).toggle(id, &all);
+        self.save_integration(cfg);
+    }
+
+    /// 启用/停用一个直连模型（网关对外提供的集合）。
+    pub fn toggle_gateway_model(&self, id: &str) {
+        let mut cfg = self.gateway.get();
+        if let Some(i) = cfg.enabled_models.iter().position(|x| x == id) {
+            cfg.enabled_models.remove(i);
+        } else {
+            cfg.enabled_models.push(id.to_string());
+        }
+        self.save_gateway(cfg);
+    }
+
+    pub fn cycle_provider_default(&self) {
+        let target = self.provider_target.get();
+        let all = self.provider_models.get();
+        let mut cfg = self.integration.get();
+        cfg.get_mut(target).cycle_default(&all);
+        self.save_integration(cfg);
+    }
+
+    pub fn set_provider_scoped(&self, on: bool) {
+        let target = self.provider_target.get();
+        if target != Target::Pi {
+            self.log(
+                Level::Skip,
+                Action::Provider,
+                "scoped models 只对 pi 生效",
+            );
+            return;
+        }
+        let mut cfg = self.integration.get();
+        cfg.get_mut(target).scoped_models = on;
+        self.save_integration(cfg);
+    }
+
+    /// free 组还是 `free:*` 模式时，按当前目录展开成具体成员：
+    /// 已有成员的顺序保留（就是优先级），新免费模型补在末尾。
+    fn expand_free_groups(&self, cfg: &mut GatewayConfig) -> bool {
+        let Some(catalog) = crate::gateway::catalog::Catalog::load_cached() else {
+            return false;
+        };
+        let mut changed = false;
+        for g in cfg.groups.iter_mut() {
+            changed |= crate::gateway::group::expand_free(g, &catalog);
+        }
+        changed
+    }
+
+    /// 网关配置/目录变了之后重算模型表。
+    pub fn refresh_provider_models(&self) {
+        let cfg = self.gateway.get();
+        let catalog = crate::gateway::catalog::Catalog::load_cached().unwrap_or_default();
+        self.provider_models
+            .set(providers::models::gateway_models(&cfg, &catalog));
+    }
+
+    pub fn refresh_provider_status(&self) {
+        self.provider_status
+            .set(providers::status_all(&self.gateway.get()));
+    }
+
+    /// 网关刷新目录后如果免费模型变了，重新展开分组并同步已接入的客户端。
+    ///
+    /// 分组本身是 `free:*` 模式，不需要改 `gateway.json`；要更新的是
+    /// 展开后的模型元数据，以及 pi / opencode 里写下的那份清单。
+    pub fn sync_catalog_changes(&self) {
+        // 没有上游 key（或网关关着）根本拉不到新目录，什么都不改。
+        let cfg = self.gateway.get();
+        if !cfg.enabled || cfg.upstream_key.trim().is_empty() {
+            return;
+        }
+        let marker = crate::gateway::sync::SyncMarker::real();
+        let Some(change) = marker.read() else {
+            return;
+        };
+        if self.catalog_sync_at.with(|t| *t >= change.at_ms) {
+            return;
+        }
+        self.catalog_sync_at.with(|t| *t = change.at_ms);
+
+        self.log(
+            Level::Info,
+            Action::Provider,
+            format!("上游目录变化：{}", change.summary()),
+        );
+        // free 组还是模式的话，按新目录展开成具体成员（顺序即优先级）。
+        let mut cfg = self.gateway.get();
+        if self.expand_free_groups(&mut cfg) {
+            if let Err(e) = cfg.save() {
+                self.log(
+                    Level::Error,
+                    Action::Config,
+                    format!("保存网关配置失败: {e}"),
+                );
+            } else {
+                self.gateway.set(cfg.clone());
+                self.log(
+                    Level::Info,
+                    Action::Config,
+                    "free 分组已按目录展开成具体模型",
+                );
+            }
+        }
+        self.refresh_provider_models();
+
+        let all = self.provider_models.get();
+        let mut synced: Vec<&str> = Vec::new();
+        let mut failed = false;
+        for target in Target::ALL {
+            if !providers::journal::Journal::real().has_active(target) {
+                continue;
+            }
+            let settings = self.integration.get().get(target).clone();
+            match providers::apply(target, &cfg, &all, &settings) {
+                Ok(_) => synced.push(target.label()),
+                Err(e) => {
+                    failed = true;
+                    self.log(
+                        Level::Error,
+                        Action::Provider,
+                        format!("自动同步 {} 失败: {e}", target.label()),
+                    );
+                }
+            }
+        }
+        if !synced.is_empty() {
+            self.log(
+                Level::Apply,
+                Action::Provider,
+                format!("已按新目录同步 {} 的网关模型", synced.join(" / ")),
+            );
+        }
+        self.refresh_provider_status();
+        // 失败时保留标记：下次目录变化或重启后再试，避免每秒重试。
+        if !failed {
+            marker.clear(change.at_ms);
+        }
+    }
+
+    /// 一个目标的现场状态。
+    pub fn provider_status_of(&self, t: Target) -> TargetStatus {
+        self.provider_status
+            .get()
+            .get(t.index())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// 一键应用：把网关供应商、勾选的模型与默认模型写进当前目标。
+    pub fn apply_provider(&self) {
+        let target = self.provider_target.get();
+        let cfg = self.gateway.get();
+        let all = self.provider_models.get();
+        let settings = self.provider_settings();
+        match providers::apply(target, &cfg, &all, &settings) {
+            Ok(r) if r.unchanged => self.log(
+                Level::Info,
+                Action::Provider,
+                format!("{} 已经是最新的，没有变化", target.label()),
+            ),
+            Ok(r) => self.log(
+                Level::Apply,
+                Action::Provider,
+                format!(
+                    "接入 {} ✓ 供应商 {} · {} 个模型 · 写了 {} 个文件",
+                    target.label(),
+                    cfg.provider,
+                    r.models,
+                    r.written.len()
+                ),
+            ),
+            Err(e) => self.log(
+                Level::Error,
+                Action::Provider,
+                format!("接入 {} 失败: {e}", target.label()),
+            ),
+        }
+        self.refresh_provider_status();
+    }
+
+    /// 一键撤销：指针级还原；有冲突时先问。
+    pub fn undo_provider(&self) {
+        let target = self.provider_target.get();
+        let plan = match providers::plan_undo(target) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log(Level::Skip, Action::Provider, e);
+                return;
+            }
+        };
+
+        if !plan.has_conflicts() {
+            self.finish_undo(target, &plan, providers::journal::ConflictMode::Skip);
+            return;
+        }
+
+        let st = self.handle();
+        let conflicts = plan.conflicts.len();
+        spawn(async move {
+            let r = nsh_base::alert_dialog()
+                .title("撤销接入")
+                .description(format!(
+                    "{conflicts} 个字段在接入后被改过。\n跳过冲突：只撤其它字段；整份恢复：用接入前的备份覆盖冲突文件。"
+                ))
+                .action("skip", "跳过冲突")
+                .action("restore", "整份恢复")
+                .cancel("cancel", "取消")
+                .show()
+                .await;
+            let mode = match r {
+                Ok(r) => match r.action.as_deref() {
+                    Some("skip") => providers::journal::ConflictMode::Skip,
+                    Some("restore") => providers::journal::ConflictMode::Restore,
+                    _ => providers::journal::ConflictMode::Cancel,
+                },
+                Err(_) => providers::journal::ConflictMode::Cancel,
+            };
+            st.finish_undo(target, &plan, mode);
+        });
+    }
+
+    fn finish_undo(
+        &self,
+        target: Target,
+        plan: &providers::journal::UndoPlan,
+        mode: providers::journal::ConflictMode,
+    ) {
+        use providers::journal::ConflictMode;
+        match providers::apply_undo(plan, mode) {
+            Ok(_) if mode == ConflictMode::Cancel => {
+                self.log(Level::Skip, Action::Provider, "撤销已取消")
+            }
+            Ok(r) => self.log(
+                Level::Apply,
+                Action::Provider,
+                format!(
+                    "撤销 {} ✓ 恢复 {} 个文件（跳过 {}）",
+                    target.label(),
+                    r.restored.len(),
+                    r.skipped
+                ),
+            ),
+            Err(e) => self.log(Level::Error, Action::Provider, format!("撤销失败: {e}")),
+        }
+        self.refresh_provider_status();
     }
 
     // ------------------------------------------------------------ 自启
@@ -624,9 +1014,19 @@ impl AppState {
             return;
         }
         let cfg = self.config.get();
-        let pcfg = probe_config(&cfg);
+        let gateway = self.gateway.get();
+        let pcfg = probe_config(&cfg, &gateway);
+        let alpha = cfg.ema_alpha;
+        let candidates = crate::net::default_candidates();
 
         self.phase.set(Phase::Probing);
+        self.progress.set(Some(Progress {
+            stage: ProgressStage::Coarse,
+            done: 0,
+            total: candidates.len(),
+            ip: String::new(),
+            detail: "生成候选".to_string(),
+        }));
         if manual {
             self.log(Level::Info, Action::Probe, "手动检测开始");
         } else {
@@ -634,12 +1034,41 @@ impl AppState {
         }
 
         let st = self.handle();
+
+        // 探测线程不能直接写 Signal（NSH 要求引擎线程写）。回调只发到通道，
+        // 由下面这个 UI 任务在引擎线程上写回信号，进度才能实时刷新。
+        let (progress_tx, progress_rx) = mpsc::channel::<Progress>();
+        let progress_tx = Arc::new(Mutex::new(progress_tx));
+        let on_progress: probe::ProgressFn = Arc::new(move |p| {
+            if let Ok(tx) = progress_tx.lock() {
+                let _ = tx.send(p);
+            }
+        });
+        let progress_rx = Arc::new(Mutex::new(progress_rx));
+        let ui_progress = st.clone();
         spawn(async move {
-            let report = nsh_core::element::blocking(move || probe::run(&pcfg))
-                .await
-                .unwrap_or_default();
+            loop {
+                let rx = Arc::clone(&progress_rx);
+                let got = nsh_core::element::blocking(move || rx.lock().unwrap().recv()).await;
+                match got {
+                    Ok(Ok(p)) if p.stage != ProgressStage::Done => {
+                        ui_progress.progress.set(Some(p))
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => break,
+                }
+            }
+        });
+
+        spawn(async move {
+            let report = nsh_core::element::blocking(move || {
+                probe::run_with_progress(&pcfg, candidates, on_progress)
+            })
+            .await
+            .unwrap_or_default();
 
             st.summary.set(Some(Summary::from_report(&report)));
+            st.api_rows.set(report.api.clone());
             if st.animates() && st.tab.get() == Tab::Ip {
                 animate_layout(super::motion::list_animation());
             }
@@ -656,9 +1085,17 @@ impl AppState {
             if let Some(cur) = st.current.get()
                 && let Some(hit) = report.samples.iter().find(|s| s.ip == cur.ip)
             {
+                // 跨轮再做一次 EMA：本轮样本只是观测值，当前分数要跟着走势走
+                let observed = hit.score_ms();
+                let smoothed = cur.score_ms.filter(|v| *v > 0).map_or(observed, |prev| {
+                    (alpha * observed as f64 + (1.0 - alpha) * prev as f64).round() as u32
+                });
                 st.current.set(Some(CurrentInfo {
                     colo: Some(hit.colo.clone()),
                     tls_ms: Some(hit.tls_ms),
+                    score_ms: Some(smoothed),
+                    rank_ms: Some(hit.rank_ms()),
+                    jitter_ms: Some(hit.jitter_ms),
                     ..cur
                 }));
             }
@@ -669,6 +1106,11 @@ impl AppState {
                 Action::Probe,
                 format!("机房分布 {}", Summary::from_report(&report).colo_line()),
             );
+            st.log(
+                Level::Info,
+                Action::Probe,
+                Summary::from_report(&report).api_line(),
+            );
             if let Some(p) = proxy {
                 st.log(
                     Level::Skip,
@@ -677,6 +1119,7 @@ impl AppState {
                 );
             }
 
+            st.progress.set(None);
             st.phase.set(Phase::Idle);
             st.schedule_next();
             st.decide_and_maybe_apply();
@@ -687,18 +1130,34 @@ impl AppState {
     pub fn decide_and_maybe_apply(&self) {
         let cfg = self.config.get();
         let pool = self.candidates.get();
-        let cur = self.current_input();
+        let mut cur = self.current_input();
+
+        // 两个计数器都在决策前更新，本轮就能看到「连续第 N 轮」
+        if let Some(c) = &mut cur {
+            let bad = if c.score_ms > cfg.degrade_ms {
+                self.consecutive_bad.with(|n| *n = n.saturating_add(1));
+                self.consecutive_bad.with(|n| *n)
+            } else {
+                self.consecutive_bad.with(|n| *n = 0);
+                0
+            };
+            c.consecutive_bad = bad;
+        }
         let d = decide::decide(cur.as_ref(), &pool, &cfg);
         let (level, text) = decision_log(&d);
         self.log(level, Action::Decide, text);
 
-        if !d.is_apply() {
-            self.consecutive_bad.with(|n| *n = 0);
+        let better = d.is_apply() || matches!(d, Decision::Keep(KeepReason::AwaitingConfirmation));
+        self.consecutive_better.with(|n| {
+            *n = if better { n.saturating_add(1) } else { 0 }
+        });
+        if !better {
             return;
         }
 
-        // 劣化计数（用于连续 N 次才切的规则）
-        self.consecutive_bad.with(|n| *n = n.saturating_add(1));
+        if !d.is_apply() {
+            return;
+        }
 
         if !cfg.guard_mode || !cfg.enabled {
             self.log(
@@ -742,16 +1201,19 @@ impl AppState {
         let ip = sample.ip.clone();
         let colo = sample.colo.clone();
         let tls = sample.tls_ms;
+        let score = sample.score_ms();
+        let jitter = sample.jitter_ms;
         spawn(async move {
             if confirm {
                 let answer = nsh_base::alert_dialog()
                     .title("确认写入 hosts")
                     .description(format!(
-                        "把 {} 指向 {}（{} · {} ms）？\n将影响：{}",
+                        "把 {} 指向 {}（{} · TTFB {} ms / 抖动 {} ms）？\n将影响：{}",
                         domains.join(" / "),
                         ip,
                         colo,
-                        tls,
+                        score,
+                        jitter,
                         ip
                     ))
                     .action("ok", "应用")
@@ -791,11 +1253,15 @@ impl AppState {
                         ip: ip.clone(),
                         colo: Some(colo.clone()),
                         tls_ms: Some(tls),
+                        score_ms: Some(score),
+                        rank_ms: Some(sample.rank_ms()),
+                        jitter_ms: Some(jitter),
                         applied_at_ms: Some(crate::log::now_ms()),
                     }));
                     st.last_error.set(None);
                     st.phase.set(Phase::Idle);
                     st.consecutive_bad.with(|n| *n = 0);
+                    st.consecutive_better.with(|n| *n = 0);
                 }
                 Ok(Err(e)) => {
                     st.log(Level::Error, Action::Apply, format!("{e}"));
@@ -857,8 +1323,11 @@ impl AppState {
             ip: cur.ip,
             colo: cur.colo.unwrap_or_default(),
             tls_ms: cur.tls_ms.unwrap_or(0),
+            score_ms: cur.score_ms.unwrap_or(0),
+            rank_ms: cur.rank_ms.or(cur.score_ms).unwrap_or(0),
             since_last_apply: Duration::from_millis(now.saturating_sub(last)),
             consecutive_bad: self.consecutive_bad.with(|n| *n),
+            consecutive_better: self.consecutive_better.with(|n| *n),
         })
     }
 
@@ -874,6 +1343,8 @@ impl AppState {
     /// 每秒调用一次。
     pub fn tick(&self) {
         self.tick_breath();
+        // 目录变化同步不受探测暂停影响
+        self.sync_catalog_changes();
         let now = crate::log::now_ms();
         let pause = self.pause.get();
 
@@ -1017,13 +1488,19 @@ mod tests {
                 colo: "SIN".into(),
                 tcp_ms: 30,
                 tls_ms: 66,
+                ttfb_ms: 233,
+                jitter_ms: 18,
+                ema_ms: 228,
                 loc: Some("CN".into()),
                 exit_ip: None,
                 samples: 1,
+                api_ms: None,
+                chat_ms: None,
             }],
             colo_histogram: vec![("SIN".into(), 15), ("NRT".into(), 1)],
             coarse_elapsed: Duration::from_millis(187),
             fine_elapsed: Duration::from_millis(10_030),
+            ..Default::default()
         };
         let s = Summary::from_report(&r);
         assert_eq!(s.qualified, 1);
@@ -1063,9 +1540,14 @@ mod tests {
                 colo: "SIN".into(),
                 tcp_ms: 1,
                 tls_ms: 2,
+                ttfb_ms: 2,
+                jitter_ms: 0,
+                ema_ms: 2,
                 loc: None,
                 exit_ip: None,
                 samples: 1,
+                api_ms: None,
+                chat_ms: None,
             },
             reason: decide::Reason::SignificantlyBetter,
         };
@@ -1085,20 +1567,46 @@ mod tests {
     }
 
     #[test]
+    fn summary_shows_api_results() {
+        let mut s = Summary::default();
+        assert_eq!(s.api_line(), "API 探测未启用");
+        s.api_ms = 320;
+        s.api_rows.push(ApiResult {
+            ip: "1.2.3.4".into(),
+            models_ms: Some(480),
+            models_status: Some(403),
+            chat_ms: None,
+            chat_status: None,
+            chat_model: String::new(),
+            note: String::new(),
+        });
+        assert_eq!(s.api_line(), "API 探测 1.2.3.4 480ms（320 ms）");
+    }
+
+    #[test]
     fn probe_config_maps_every_field() {
         let cfg = Config::default();
-        let p = probe_config(&cfg);
+        let mut gateway = GatewayConfig::default();
+        gateway.upstream_key = "sk-test".into();
+        let p = probe_config(&cfg, &gateway);
         assert_eq!(p.sni, "opencode.ai");
         assert_eq!(p.fine_top_k, 64);
         assert_eq!(p.workers, 32);
         assert_eq!(p.colos, cfg.colos);
-        assert_eq!(p.max_tls_ms, 400);
+        assert_eq!(p.max_ttfb_ms, 400);
+        assert_eq!(p.rounds, 3);
+        assert_eq!(p.max_jitter_ms, 150);
+        assert_eq!(p.api_key, "sk-test");
+        assert_eq!(p.api_model, "subq-savant-1.4-free");
+        assert_eq!(p.api_top_k, 5);
+        assert_eq!(p.api_rounds, 2);
+        assert!((p.ema_alpha - 0.4).abs() < f64::EPSILON);
         assert_eq!(p.coarse_timeout.as_millis() as u64, 800);
     }
 
     #[test]
     fn tab_labels() {
         let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, vec!["概览", "优选", "网关", "日志", "设置"]);
+        assert_eq!(labels, vec!["概览", "优选", "网关", "接入", "日志", "设置"]);
     }
 }

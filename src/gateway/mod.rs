@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod config;
 pub mod group;
 pub mod server;
+pub mod sync;
 pub mod upstream;
 
 use std::sync::OnceLock;

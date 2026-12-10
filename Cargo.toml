@@ -16,7 +16,9 @@ log = "0.4"
 hosts-core = { path = "crates/hosts-core" }
 
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+# 客户端 key 的随机生成（ring 已间接依赖，这里直接用）
+getrandom = "0.2"
 
 # 网关：本地 OpenAI 兼容服务 + 上游 OpenCode Go
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }

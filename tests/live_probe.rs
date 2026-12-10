@@ -37,8 +37,8 @@ fn tls_probe_reports_colo_for_known_ip() {
     .expect("应能完成握手与请求");
 
     println!(
-        "104.18.32.1 -> status={} colo={:?} connect={}ms tls={}ms total={}ms loc={:?} exit={:?}",
-        r.status, r.trace.colo, r.connect_ms, r.tls_ms, r.total_ms, r.trace.loc, r.trace.ip
+        "104.18.32.1 -> status={} colo={:?} connect={}ms tls={}ms ttfb={}ms total={}ms loc={:?} exit={:?}",
+        r.status, r.trace.colo, r.connect_ms, r.tls_ms, r.ttfb_ms, r.total_ms, r.trace.loc, r.trace.ip
     );
 
     assert_eq!(r.status, 200);
@@ -47,7 +47,8 @@ fn tls_probe_reports_colo_for_known_ip() {
     assert_eq!(r.trace.colo.as_ref().unwrap().len(), 3);
     // 分开计时才有意义：TLS 一定在 TCP 之后
     assert!(r.tls_ms >= r.connect_ms.saturating_sub(5));
-    assert!(r.total_ms >= r.tls_ms);
+    assert!(r.ttfb_ms >= r.tls_ms);
+    assert!(r.total_ms >= r.ttfb_ms);
 }
 
 /// 同一组 IP 在不同路由下可能落不同机房；这个测试把事实打印出来，
@@ -148,11 +149,13 @@ fn full_pipeline_runs() {
     println!("\n前 10 名:");
     for s in report.samples.iter().take(10) {
         println!(
-            "  {:<15} {:<4} tcp={:<4} tls={:<4} 出口={}",
+            "  {:<15} {:<4} tcp={:<4} ttfb={:<4} 抖动={:<4} 分={:<4} 出口={}",
             s.ip,
             s.colo,
             s.tcp_ms,
-            s.tls_ms,
+            s.ttfb_ms,
+            s.jitter_ms,
+            s.score_ms(),
             s.exit_summary()
         );
     }

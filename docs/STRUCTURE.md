@@ -184,6 +184,7 @@ webpki-roots = "1"          # 根证书
 | 应用器 Applier | `src/hosts/apply.rs` + `scripts/apply-hosts.ps1` |
 | 提权注册 | `src/hosts/elevate.rs` + `scripts/bootstrap-task.ps1` |
 | Config / Log | `src/config/*`、`src/log/mod.rs` |
+| 客户端接入 | `src/providers/*` + `src/ui/providers.rs` |
 
 ---
 

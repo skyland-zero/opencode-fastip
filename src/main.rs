@@ -32,6 +32,15 @@ fn spike_args() -> bool {
     true
 }
 
+/// 窗口/任务栏图标（仅开发运行时用：打包后的 exe 自带图标资源，会忽略它）。
+#[cfg(target_os = "windows")]
+fn app_icon() -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("assets")
+        .join("icon.ico");
+    path.is_file().then_some(path)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
     if spike_args() {
@@ -52,6 +61,8 @@ fn main() -> impl std::process::Termination {
                 // `cargo run` 下读恒为 false、写返回 Unavailable。
                 #[cfg(target_os = "windows")]
                 login_item: true,
+                #[cfg(target_os = "windows")]
+                icon: app_icon(),
                 size: (440, 620),
                 ..Default::default()
             },
@@ -69,6 +80,8 @@ fn main() -> impl std::process::Termination {
             // 登录项（开机自启）：只有打包后的独立应用才有。
             #[cfg(target_os = "windows")]
             login_item: true,
+            #[cfg(target_os = "windows")]
+            icon: app_icon(),
             size: (440, 620),
             ..Default::default()
         },

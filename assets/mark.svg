@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 408 440" role="img" aria-label="opencode-fastip">
+  <!-- 飞行石：与应用图标同一颗宝石，标题栏等小尺寸用 -->
+  <polygon points="112,24 296,24 408,156 204,440 0,156" fill="#5FD3F5"/>
+  <polygon points="112,24 296,24 258,62 150,62" fill="#B0F2FF"/>
+  <polygon points="112,24 150,62 0,156" fill="#5FC8F0"/>
+  <polygon points="296,24 258,62 408,156" fill="#38A6DA"/>
+  <polygon points="150,62 258,62 408,156 0,156" fill="#7CE0FA"/>
+  <polygon points="0,156 204,156 204,440" fill="#2C7EBC"/>
+  <polygon points="408,156 204,156 204,440" fill="#1A5A92"/>
+  <polygon points="0,156 96,156 204,440" fill="#48A8D8"/>
+</svg>

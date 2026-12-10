@@ -7,7 +7,7 @@ use std::time::Duration;
 use reqwest::Client;
 use serde_json::Value;
 
-use crate::gateway::catalog::{Catalog, ModelEntry};
+use crate::gateway::catalog::{protocol_path, Catalog, ModelEntry};
 
 /// 上游错误。
 #[derive(Debug)]
@@ -114,15 +114,17 @@ impl Upstream {
         Ok(Catalog::parse(&body))
     }
 
-    /// 转发一次 chat completions。
+    /// 转发一次请求。
     ///
-    /// `entry` 是目录里的信息（可能没有），决定上游 base_url。
+    /// `entry` 是目录里的信息（可能没有），`protocol` 是选定的协议
+    /// （`chat-completions` / `responses` / `messages`），决定上游 base_url 与路径。
     /// `session` 会作为 `x-opencode-session` 带上（上游要求）。
     /// 返回上游的原始响应（含流式正文）。
     pub async fn chat(
         &self,
         body: &Value,
         entry: Option<&ModelEntry>,
+        protocol: &str,
         proxy: bool,
         session: &str,
     ) -> Result<reqwest::Response, UpstreamError> {
@@ -130,9 +132,13 @@ impl Upstream {
             return Err(UpstreamError::NoKey);
         }
         let base = entry
-            .map(|e| e.api_base("chat-completions", &self.base))
+            .map(|e| e.api_base(protocol, &self.base))
             .unwrap_or_else(|| self.base.clone());
-        let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+        let url = format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            protocol_path(protocol)
+        );
         let resp = self
             .authed(self.client(proxy).post(&url))
             .header("x-opencode-session", session)
