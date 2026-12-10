@@ -39,22 +39,51 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/AppData/Local/nsh
-          key: nsh-0.9.0-windows-x64
+          key: nsh-0.9.0-windows-x64-v2
 
       - name: Install NSH
         if: steps.cache-nsh.outputs.cache-hit != 'true'
         shell: pwsh
         env:
-          NSH_DOWNLOAD_URL: https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-windows-x86_64.zip
+          NSH_SIZE: 136124880
+          NSH_SHA256: 2fded0e8d9634a81e4d9cabba297a7e1a17786664f318eb19851c873e856a8c4
         run: |
-          try {
-            .\scripts\install-nsh.ps1
-          } catch {
-            Write-Warning "direct nsh download failed: $_"
-            Write-Warning "retrying via ghfast mirror"
-            $env:NSH_DOWNLOAD_URL = 'https://ghfast.top/https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-windows-x86_64.zip'
-            .\scripts\install-nsh.ps1
+          $ProgressPreference = 'SilentlyContinue'
+          $zip = Join-Path $env:TEMP 'nsh-windows-x86_64.zip'
+          $urls = @(
+            'https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-windows-x86_64.zip',
+            'https://ghfast.top/https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-windows-x86_64.zip'
+          )
+          $ok = $false
+          foreach ($url in $urls) {
+            try {
+              Write-Host "downloading $url"
+              & curl.exe -L --fail --retry 3 --retry-delay 2 -o $zip $url
+              if ($LASTEXITCODE -ne 0) { throw "curl exit $LASTEXITCODE" }
+              $size = (Get-Item $zip).Length
+              if ($size -ne [long]$env:NSH_SIZE) { throw "size mismatch: $size" }
+              $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+              if ($hash -ne $env:NSH_SHA256) { throw "sha256 mismatch: $hash" }
+              $ok = $true
+              break
+            } catch {
+              Write-Warning "download failed: $_"
+              Remove-Item $zip -Force -ErrorAction SilentlyContinue
+            }
           }
+          if (-not $ok) { throw 'NSH download failed' }
+
+          $extract = Join-Path $env:TEMP 'nsh-extract'
+          if (Test-Path $extract) { Remove-Item $extract -Recurse -Force }
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+          $src = Join-Path $extract 'nsh'
+          if (-not (Test-Path (Join-Path $src 'bin\nsh.exe'))) { throw 'bad NSH zip layout' }
+
+          $dst = Join-Path $env:LOCALAPPDATA 'nsh'
+          if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+          New-Item -ItemType Directory -Path $dst -Force | Out-Null
+          Copy-Item (Join-Path $src '*') $dst -Recurse -Force
+          Write-Host "NSH installed to $dst"
 
       - name: Add NSH to PATH
         shell: pwsh
