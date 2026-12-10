@@ -3,9 +3,11 @@
 //! 结构上只有这一层知道"有哪些页"，页面本身只拿 [`AppState`] 读信号。
 
 pub mod logs;
+pub mod motion;
 pub mod settings;
 pub mod state;
 pub mod status;
+pub mod theme;
 pub mod widgets;
 
 use nsh_base::theme;
@@ -108,6 +110,17 @@ pub fn App() -> impl IntoElement {
         nsh_core::element::desktop::window()
             .id("main")
             .title("opencode-fastip")
+            .attributes({
+                // 隐藏系统标题栏，改由 nsh 的 TitleBar 画（系统的最小化/关闭按钮仍在）
+                let mut bar = nsh_core::desktop::TitleBarOptions::default();
+                bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
+                bar.height = Some(Points(36.0));
+                let mut attrs = nsh_core::desktop::WindowAttributes::default();
+                attrs.title_bar = Some(bar);
+                // Windows 11 上是 Mica（`Backdrop::Window`）；旧系统自动退回不透明背景
+                attrs.backdrop = Some(nsh_core::desktop::Backdrop::Window);
+                attrs
+            })
             .default_size(nsh_core::geometry::size(px(440.0), px(520.0)))
             .open(move || s_open.win_open.get())
             .on_open_change(move |e: &OpenChange| {
@@ -126,92 +139,98 @@ fn root(st: AppState) -> View {
         .h_full()
         .flex_col()
         .bg(t.background)
+        .child(title_bar(st.clone()))
         .child(tab_bar(st.clone()))
         .child(
             view()
                 .w_full()
                 .flex_1()
-                .child(when(
-                    {
-                        let s = st.clone();
-                        move || s.tab.get() == Tab::Status
-                    },
-                    {
-                        let s = st.clone();
-                        move || status::page(s.clone())
-                    },
-                ))
-                .child(when(
-                    {
-                        let s = st.clone();
-                        move || s.tab.get() == Tab::Settings
-                    },
-                    {
-                        let s = st.clone();
-                        move || settings::page(s.clone())
-                    },
-                ))
-                .child(when(
-                    {
-                        let s = st.clone();
-                        move || s.tab.get() == Tab::Logs
-                    },
-                    {
-                        let s = st.clone();
-                        move || logs::page(s.clone())
-                    },
-                )),
+                .child(page_body(st.clone(), Tab::Status, status::page))
+                .child(page_body(st.clone(), Tab::Settings, settings::page))
+                .child(page_body(st.clone(), Tab::Logs, logs::page)),
         )
         .child(status::footer(st))
 }
 
-/// 顶部三段切换。
-fn tab_bar(st: AppState) -> View {
+/// 当前页：切页时从切换方向的一侧滑入（绘制位移，不影响布局）。
+fn page_body(st: AppState, tab: Tab, body: fn(AppState) -> View) -> impl IntoElement {
+    let s = st.clone();
+    let slide = st.page_slide;
+    when(
+        move || s.tab.get() == tab,
+        move || {
+            let s2 = s.clone();
+            view()
+                .w_full()
+                .flex_1()
+                .bind_translate_x(&slide)
+                .child(body(s2))
+        },
+    )
+}
+
+/// 自绘标题栏（系统标题栏已在窗口属性里隐藏）。
+///
+/// `TitleBar` 自己处理拖动与系统按钮占位，这里只管标识和运行状态点。
+fn title_bar(st: AppState) -> impl IntoElement {
     let t = theme();
-    let (border, primary, primary_fg, fg, card) = (
-        t.border,
-        t.primary,
-        t.primary_foreground,
-        t.foreground,
-        t.card,
-    );
-    view()
-        .w_full()
-        .px(px(16.0))
-        .py(px(10.0))
+    let s = st.clone();
+    let breath = st.breath;
+    nsh_base::title_bar()
+        .px(px(12.0))
+        .gap(px(8.0))
+        .bg(t.background)
         .child(
             view()
+                .w(px(8.0))
+                .h(px(8.0))
+                .rounded_full()
+                .bind_opacity(&breath)
+                .bg(move || status::phase_color(&s.phase.get())),
+        )
+        .child(
+            text("opencode-fastip")
+                .text_size(px(12.0))
+                .text_color(t.muted_foreground),
+        )
+}
+
+/// 顶部三段导航（nsh 的 Tabs：指示器随选中项原生滑动）。
+fn tab_bar(st: AppState) -> View {
+    let t = theme();
+    let (primary, primary_fg, fg, border) =
+        (t.primary, t.primary_foreground, t.foreground, t.border);    view()
+        .w_full()
+        .px(px(12.0))
+        .py(px(6.0))
+        .child(
+            nsh_base::tabs()
                 .flex_row()
                 .w_full()
-                .gap(px(4.0))
+                .indicator_style(move |s| {
+                    s.top(px(3.0))
+                        .bottom(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(primary)
+                })
                 .children(Tab::ALL.map(|tab| {
                     let s = st.clone();
-                    let active = {
+                    let selected = {
                         let s2 = st.clone();
                         move || s2.tab.get() == tab
                     };
-                    let a2 = active.clone();
-                    let a3 = active;
-                    nsh_base::button()
+                    let label_color = {
+                        let selected = selected.clone();
+                        move || if selected() { primary_fg } else { fg }
+                    };
+                    nsh_base::tab()
                         .flex_1()
-                        .py(px(6.0))
                         .items_center()
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(border)
-                        .bg(move || if a2() { primary } else { card })
-                        .child(
-                            text(tab.label()).text_size(px(13.0)).text_color(
-                                move || {
-                                    if a3() {
-                                        primary_fg
-                                    } else {
-                                        fg
-                                    }
-                                },
-                            ),
-                        )
-                        .on_press(move || s.tab.set(tab))
+                        .justify_center()
+                        .py(px(6.0))
+                        .selected(selected)
+                        .on_press(move |_: &()| s.switch_tab(tab))
+                        .child(text(tab.label()).text_size(px(13.0)).text_color(label_color))
                 })),
         )
         .border_b_1()

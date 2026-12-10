@@ -19,6 +19,11 @@ use std::sync::OnceLock;
 
 static STARTED: OnceLock<()> = OnceLock::new();
 
+/// 网关是否已经在本进程里启动过。
+pub fn started() -> bool {
+    STARTED.get().is_some()
+}
+
 /// 在后台线程里启动网关（应用启动时调用一次；重复调用无副作用）。
 pub fn start_default() {
     let mut cfg = config::GatewayConfig::load_or_create();

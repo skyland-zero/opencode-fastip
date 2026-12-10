@@ -58,7 +58,10 @@ fn main() -> impl std::process::Termination {
         );
     }
     platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<nsh_app_opencode_fastip::App>()),
+        platform::AppSource::Rust(
+            platform::Root::of::<nsh_app_opencode_fastip::App>()
+                .tokens(nsh_app_opencode_fastip::ui::theme::tokens()),
+        ),
         platform::AppOptions {
             title: "opencode-fastip".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]

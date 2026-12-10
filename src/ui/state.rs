@@ -10,6 +10,7 @@ use nsh_core::prelude::*;
 
 use crate::config::{self, Config};
 use crate::decide::{self, Current, Decision};
+use crate::gateway::config::GatewayConfig;
 use crate::hosts::{self, apply::ApplyError, elevate};
 use crate::log::{Action, Level, LogBuffer, LogLine};
 use crate::probe::{self, ProbeConfig, Report, Sample};
@@ -29,6 +30,14 @@ pub enum Tab {
 
 impl Tab {
     pub const ALL: [Self; 3] = [Self::Status, Self::Settings, Self::Logs];
+
+    /// 在 [`Self::ALL`] 里的序号（切页方向用）。
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|t| *t == self)
+            .unwrap_or(0)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -270,6 +279,8 @@ pub struct AppState {
     pub summary: Signal<Option<Summary>>,
     pub proxy: Signal<Option<String>>,
     pub config: Signal<Config>,
+    /// 网关配置（`gateway.json`）。
+    pub gateway: Signal<GatewayConfig>,
     pub logs: Signal<Vec<LogLine>>,
     pub log_level: Signal<Option<Level>>,
     pub log_action: Signal<Option<Action>>,
@@ -279,9 +290,16 @@ pub struct AppState {
     pub last_error: Signal<Option<String>>,
     /// 主窗口是否打开（关掉只是隐藏，托盘还在）。
     pub win_open: Signal<bool>,
+    /// 设置页「高级」是否展开。
+    pub advanced_open: Signal<bool>,
+    /// 检测中呼吸点的透明度值。
+    pub breath: AnimatedValue,
+    /// 页面滑入的水平位移（pt），切换后归零。
+    pub page_slide: AnimatedValue,
     buf: Stored<LogBuffer>,
     next_probe_at: Stored<u64>,
     consecutive_bad: Stored<u32>,
+    breathing: Stored<bool>,
 }
 
 impl AppState {
@@ -306,6 +324,7 @@ impl AppState {
             summary: signal(None),
             proxy: signal(None),
             config: signal(cfg.clone()),
+            gateway: signal(GatewayConfig::load_or_create()),
             logs: signal(Vec::new()),
             log_level: signal(None),
             log_action: signal(None),
@@ -314,9 +333,13 @@ impl AppState {
             task_ready: signal(elevate::task_exists()),
             last_error: signal(None),
             win_open: signal(true),
+            advanced_open: signal(false),
+            breath: animated_value(1.0),
+            page_slide: animated_value(0.0),
             buf: stored(LogBuffer::new(LOG_CAP)),
             next_probe_at: stored(crate::log::now_ms() + 5_000),
             consecutive_bad: stored(0),
+            breathing: stored(false),
         };
 
         if created {
@@ -363,8 +386,11 @@ impl AppState {
     pub fn refresh_logs(&self) {
         let level = self.log_level.get();
         let action = self.log_action.get();
-        self.logs
-            .set(self.buf.with(|b| b.filtered(level, action)));
+        let next = self.buf.with(|b| b.filtered(level, action));
+        if self.animates() && self.tab.get() == Tab::Logs {
+            animate_layout(super::motion::list_animation());
+        }
+        self.logs.set(next);
     }
 
     pub fn clear_logs(&self) {
@@ -403,6 +429,72 @@ impl AppState {
             .set(cfg.interval_minutes.saturating_mul(60).max(60));
         self.config.set(cfg);
         self.log(Level::Info, Action::Config, "配置已保存");
+    }
+
+    // ------------------------------------------------------------ 页面
+
+    /// 界面动效是否该播（应用开关 + 系统减少动效）。
+    pub fn animates(&self) -> bool {
+        super::motion::enabled(self.config.get().ui_animations)
+    }
+
+    /// 切换页面：先给下一次提交装上布局动画，再改当前页。
+    pub fn switch_tab(&self, tab: Tab) {
+        if self.tab.get() == tab {
+            return;
+        }
+        if self.animates() {
+            // 新页从切换方向的一侧滑入（只移动绘制，不动布局）。
+            let dir = if tab.index() > self.tab.get().index() {
+                12.0
+            } else {
+                -12.0
+            };
+            self.page_slide.set(dir);
+            self.page_slide
+                .timing(0.0, super::motion::PAGE_MS, Easing::Bezier(0.0, 0.0, 0.58, 1.0));
+            animate_layout(super::motion::page_animation());
+        }
+        self.tab.set(tab);
+    }
+
+    // ------------------------------------------------------------ 网关
+
+    /// 保存网关配置；网关没在跑时顺手启动，已在跑则等重启生效。
+    pub fn save_gateway(&self, mut cfg: GatewayConfig) {
+        let fixed = cfg.sanitize();
+        if let Err(e) = cfg.save() {
+            self.log(Level::Error, Action::Config, format!("保存网关配置失败: {e}"));
+            return;
+        }
+        if !fixed.is_empty() {
+            self.log(
+                Level::Skip,
+                Action::Config,
+                format!("已修正网关字段: {}", fixed.join(", ")),
+            );
+        }
+        let running = crate::gateway::started();
+        self.gateway.set(cfg);
+        self.log(Level::Info, Action::Config, "网关配置已保存");
+        if running {
+            self.log(Level::Skip, Action::Config, "网关已在运行，改动重启应用后生效");
+            return;
+        }
+        crate::gateway::start_default();
+        self.log(
+            if crate::gateway::started() {
+                Level::Info
+            } else {
+                Level::Skip
+            },
+            Action::Config,
+            if crate::gateway::started() {
+                "网关已启动"
+            } else {
+                "网关未启动（开关关闭或未填 key）"
+            },
+        );
     }
 
     // ------------------------------------------------------------ 自启
@@ -509,6 +601,9 @@ impl AppState {
                 .unwrap_or_default();
 
             st.summary.set(Some(Summary::from_report(&report)));
+            if st.animates() && st.tab.get() == Tab::Status {
+                animate_layout(super::motion::list_animation());
+            }
             st.candidates.set(report.samples.clone());
 
             let proxy = report
@@ -739,6 +834,7 @@ impl AppState {
 
     /// 每秒调用一次。
     pub fn tick(&self) {
+        self.tick_breath();
         let now = crate::log::now_ms();
         let pause = self.pause.get();
 
@@ -766,6 +862,26 @@ impl AppState {
         if now >= next && !self.phase.get().is_busy() {
             self.probe_now(false);
         }
+    }
+
+    /// 检测/应用时让呼吸点循环淡入淡出，结束时回到常亮。
+    fn tick_breath(&self) {
+        let busy = self.phase.get().is_busy();
+        let animate = busy && super::motion::enabled(self.config.get().ui_animations);
+        self.breathing.with(|b| {
+            if animate && !*b {
+                *b = true;
+                let mut timing = KeyframeTiming::new(1_200.0);
+                timing.iterations = None;
+                timing.direction = PlaybackDirection::Alternate;
+                self.breath
+                    .keyframes([Keyframe::new(0.35), Keyframe::new(1.0)], timing);
+            } else if !animate && *b {
+                *b = false;
+                self.breath.stop();
+                self.breath.set(1.0);
+            }
+        });
     }
 
     /// 生成一个只带信号句柄的副本（`spawn` 里用）。

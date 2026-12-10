@@ -197,7 +197,7 @@ impl GroupConfig {
 }
 
 /// 网关配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GatewayConfig {
     /// 总开关。
@@ -234,6 +234,19 @@ impl Default for GatewayConfig {
             request_timeout_seconds: 600,
         }
     }
+}
+
+/// key 的展示形式：只露最后 4 位，空 key 显示「未填写」。
+pub fn mask_key(key: &str) -> String {
+    let k = key.trim();
+    if k.is_empty() {
+        return "未填写".to_string();
+    }
+    let tail: String = k
+        .chars()
+        .skip(k.chars().count().saturating_sub(4))
+        .collect();
+    format!("••••{tail}")
 }
 
 /// 开箱即用的两个组：免费池与 DeepSeek。
@@ -402,6 +415,14 @@ mod tests {
         assert_eq!(c.groups.len(), 1);
         assert_eq!(c.groups[0].id, "free");
         assert_eq!(c.groups[0].members, ["free:*"]);
+    }
+
+    #[test]
+    fn mask_key_hides_all_but_tail() {
+        assert_eq!(mask_key(""), "未填写");
+        assert_eq!(mask_key("   "), "未填写");
+        assert_eq!(mask_key("oc_sk_1234567890ab"), "••••90ab");
+        assert_eq!(mask_key("abc"), "••••abc");
     }
 
     #[test]

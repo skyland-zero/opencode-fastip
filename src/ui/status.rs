@@ -18,65 +18,22 @@ pub fn page(st: AppState) -> View {
                 .w_full()
                 .p(px(16.0))
                 .gap(px(12.0))
-                .child(status_bar(st.clone()))
-                .child(current_card(st.clone()))
                 .child(action_row(st.clone()))
+                .child(current_card(st.clone()))
                 .child(candidates_section(s.clone()))
                 .child(recent_section(s)),
         ),
     )
 }
 
-/// 顶部状态条。
-fn status_bar(st: AppState) -> View {
-    let t = theme();
-    let s = st.clone();
-    view()
-        .w_full()
-        .px(px(12.0))
-        .py(px(10.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .bg(t.card)
-        .rounded(t.radius)
-        .border_1()
-        .border_color(t.border)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(dot_for(st.clone()))
-                .child(
-                    text(move || s.phase.get().label().to_string())
-                        .text_size(px(13.0)),
-                ),
-        )
-        .child(
-            text(move || {
-                let left = s.countdown.get();
-                let phase = s.phase.get();
-                match phase {
-                    Phase::Paused => format!("剩余 {}", fmt_mmss(left)),
-                    Phase::Probing | Phase::Applying => "进行中".to_string(),
-                    _ => format!("下次检测 {}", fmt_mmss(left)),
-                }
-            })
-            .text_size(px(12.0))
-            .text_color(t.muted_foreground),
-        )
-}
-
-fn dot_for(st: AppState) -> View {
-    let s = st.clone();
-    let color = move || match s.phase.get() {
+/// 运行阶段对应的颜色（标题栏、页脚、状态点共用）。
+pub fn phase_color(phase: &Phase) -> AdaptiveColor {
+    match phase {
         Phase::Idle => w::success(),
         Phase::Probing | Phase::Applying => w::accent(),
         Phase::Paused => w::warning(),
         Phase::Error(_) => w::danger(),
-    };
-    w::dot(color(), true)
+    }
 }
 
 /// 主卡片：当前生效的 IP。
@@ -152,7 +109,7 @@ fn current_card(st: AppState) -> View {
 /// 代理警告条（只有检测到代理时才显示）。
 fn proxy_banner(st: AppState) -> impl IntoElement {
     let t = theme();
-    let bg = t.background;
+    let (muted, fg) = (t.muted, t.foreground);
     let s = st.clone();
     view().w_full().child(when(
         move || s.proxy.get().is_some(),
@@ -164,7 +121,9 @@ fn proxy_banner(st: AppState) -> impl IntoElement {
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(6.0))
-                    .bg(w::warning())
+                    .bg(muted)
+                    .border_1()
+                    .border_color(w::warning())
                     .child(
                         text(move || {
                             format!(
@@ -173,7 +132,7 @@ fn proxy_banner(st: AppState) -> impl IntoElement {
                             )
                         })
                         .text_size(px(12.0))
-                        .text_color(bg),
+                        .text_color(fg),
                     )
             }
         },
@@ -391,41 +350,76 @@ fn recent_section(st: AppState) -> View {
         )
 }
 
-/// 页脚：提权状态 + 版本。
+/// 页脚状态栏：运行阶段与倒计时 + 提权状态 + 版本（所有页面共用）。
 pub fn footer(st: AppState) -> View {
     let t = theme();
     let muted = t.muted_foreground;
     let s = st.clone();
+    let s2 = st.clone();
+    let breath = st.breath;
     view()
         .w_full()
         .px(px(16.0))
-        .py(px(8.0))
+        .py(px(6.0))
         .flex_row()
         .items_center()
         .justify_between()
         .border_t_1()
         .border_color(t.border)
         .child(
-            text(move || {
-                if s.task_ready.get() {
-                    "提权 ✓ 已就绪".to_string()
-                } else {
-                    "提权 ⚠ 需要一次性授权".to_string()
-                }
-            })
-            .text_size(px(12.0))
-            .text_color(move || {
-                if s.task_ready.get() {
-                    muted
-                } else {
-                    w::warning()
-                }
-            }),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded_full()
+                        .bind_opacity(&breath)
+                        .bg(move || phase_color(&s.phase.get())),
+                )
+                .child(
+                    text(move || {
+                        let phase = s.phase.get();
+                        let left = s.countdown.get();
+                        match phase {
+                            Phase::Paused => format!("已暂停 · 剩余 {}", fmt_mmss(left)),
+                            Phase::Probing | Phase::Applying => "进行中…".to_string(),
+                            _ => format!("下次检测 {}", fmt_mmss(left)),
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .text_color(muted),
+                ),
         )
         .child(
-            text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                .text_size(px(12.0))
-                .text_color(t.muted_foreground),
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    text(move || {
+                        if s2.task_ready.get() {
+                            "提权 ✓".to_string()
+                        } else {
+                            "提权 ⚠".to_string()
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .text_color(move || {
+                        if s2.task_ready.get() {
+                            muted
+                        } else {
+                            w::warning()
+                        }
+                    }),
+                )
+                .child(
+                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                        .text_size(px(12.0))
+                        .text_color(muted),
+                ),
         )
 }
 

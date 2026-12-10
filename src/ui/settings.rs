@@ -6,6 +6,7 @@ use nsh_core::prelude::*;
 use super::state::AppState;
 use super::widgets as w;
 use crate::config::Config;
+use crate::gateway::config::{mask_key, GatewayConfig};
 
 pub fn page(st: AppState) -> View {
     let t = theme();
@@ -24,6 +25,7 @@ pub fn page(st: AppState) -> View {
                     .child(colos_section(st.clone()))
                     .child(threshold_section(st.clone()))
                     .child(system_section(st.clone()))
+                    .child(gateway_section(st.clone()))
                     .child(advanced_section(s)),
             ),
         )
@@ -80,7 +82,7 @@ fn probe_section(st: AppState) -> View {
                         let s6 = s5.clone();
                         move || s6.config.get().guard_mode
                     };
-                    w::switch_pill(on, move || {
+                    w::switch_pill(on, st.animates(), move || {
                         let mut cfg = s5.config.get();
                         cfg.guard_mode = !cfg.guard_mode;
                         s5.save_config(cfg);
@@ -105,7 +107,7 @@ fn probe_section(st: AppState) -> View {
                         let s7 = s6.clone();
                         move || s7.config.get().confirm_before_apply
                     };
-                    w::switch_pill(on, move || {
+                    w::switch_pill(on, st.animates(), move || {
                         let mut cfg = s6.config.get();
                         cfg.confirm_before_apply = !cfg.confirm_before_apply;
                         s6.save_config(cfg);
@@ -379,9 +381,33 @@ fn system_section(st: AppState) -> View {
                         let s2 = s.clone();
                         move || s2.config.get().launch_at_login
                     };
-                    w::switch_pill(on, move || {
+                    w::switch_pill(on, st.animates(), move || {
                         let value = !s_login.config.get().launch_at_login;
                         s_login.set_launch_at_login(value);
+                    })
+                }),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    view()
+                        .gap(px(2.0))
+                        .child(text("界面动画").text_size(px(13.0)))
+                        .child(w::footnote("页面切换与指示器滑动；系统要求减少动效时自动关闭")),
+                )
+                .child({
+                    let on = {
+                        let s2 = s.clone();
+                        move || s2.config.get().ui_animations
+                    };
+                    w::switch_pill(on, st.animates(), move || {
+                        let mut cfg = s.config.get();
+                        cfg.ui_animations = !cfg.ui_animations;
+                        s.save_config(cfg);
                     })
                 }),
         )
@@ -431,22 +457,165 @@ fn system_section(st: AppState) -> View {
         ))
 }
 
+// ------------------------------------------------------------ 网关
+
+fn gateway_section(st: AppState) -> View {
+    let t = theme();
+    let animate = st.animates();
+    let s = st.clone();
+    let s_base = st.clone();
+    let s_key = st.clone();
+    let s_on = st.clone();
+    w::card()
+        .child(w::section("网关（OpenCode Go 上游）"))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    view()
+                        .gap(px(2.0))
+                        .child(text("供应商").text_size(px(13.0)))
+                        .child(w::footnote(move || s_base.gateway.get().upstream_base.clone())),
+                )
+                .child(w::badge("OpenCode Go", w::accent())),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    view()
+                        .gap(px(2.0))
+                        .child(text("上游 key").text_size(px(13.0)))
+                        .child(w::footnote(move || mask_key(&s_key.gateway.get().upstream_key))),
+                )
+                .child(w::ghost_button("填入 key").on_press(move || {
+                    let s2 = st.clone();
+                    spawn(async move {
+                        let r = nsh_base::alert_dialog()
+                            .title("上游 key")
+                            .description("OpenCode Go 订阅 key（oc_sk_...）")
+                            .input(nsh_base::AlertDialogInput::new().placeholder("oc_sk_..."))
+                            .action("ok", "保存")
+                            .cancel("cancel", "取消")
+                            .show()
+                            .await;
+                        if let Ok(r) = r
+                            && r.action.as_deref() == Some("ok")
+                            && let Some(v) = r.value
+                        {
+                            let key = v.trim().to_string();
+                            if !key.is_empty() {
+                                let mut cfg = s2.gateway.get();
+                                cfg.upstream_key = key;
+                                s2.save_gateway(cfg);
+                            }
+                        }
+                    });
+                })),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    view()
+                        .gap(px(2.0))
+                        .child(text("启用网关").text_size(px(13.0)))
+                        .child(w::footnote("本机 OpenAI 兼容入口")),
+                )
+                .child({
+                    let on = {
+                        let s2 = s_on.clone();
+                        move || s2.gateway.get().enabled
+                    };
+                    w::switch_pill(on, animate, move || {
+                        let mut cfg = s_on.gateway.get();
+                        cfg.enabled = !cfg.enabled;
+                        s_on.save_gateway(cfg);
+                    })
+                }),
+        )
+        .child(w::kv("监听地址", move || s.gateway.get().listen))
+        .child(w::kv("配置文件", || GatewayConfig::path().display().to_string()))
+        .child(w::footnote(
+            "代理 proxy.url 仍在 gateway.json 里手填；网关已在运行时，改动需重启应用生效",
+        ))
+        .border_color(t.border)
+}
+
 // ------------------------------------------------------------ 高级
 
 fn advanced_section(st: AppState) -> View {
+    let t = theme();
     let s = st.clone();
+    let s_toggle = st.clone();
+    let open = {
+        let s2 = st.clone();
+        move || s2.advanced_open.get()
+    };
+    let reveal = {
+        let s3 = st.clone();
+        move || s3.animates()
+    };
     w::card()
-        .child(w::section("高级（只读）"))
-        .child(w::kv("粗筛并发", move || format!("{}", s.config.get().coarse_concurrency)))
-        .child(w::kv(
-            "粗筛超时",
-            move || format!("{} ms", s.config.get().coarse_timeout_ms),
-        ))
-        .child(w::kv("精测 TopK", move || format!("{}", s.config.get().fine_top_k)))
-        .child(w::kv("TLS 上限", move || format!("{} ms", s.config.get().max_tls_ms)))
-        .child(w::kv(
-            "日志保留",
-            move || format!("{} 天", s.config.get().log_keep_days),
-        ))
-        .child(w::kv("配置文件", || Config::path().display().to_string()))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(w::section("高级（只读）"))
+                .child(
+                    w::ghost_button(move || {
+                        if s_toggle.advanced_open.get() {
+                            "收起"
+                        } else {
+                            "展开"
+                        }
+                    })
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .on_press(move || {
+                        let now = s_toggle.advanced_open.get();
+                        s_toggle.advanced_open.set(!now);
+                    }),
+                ),
+        )
+        .child(
+            nsh_base::collapsible()
+                .open(open)
+                .reveal(reveal)
+                .reveal_spring(Some(super::motion::reveal_spring()))
+                .content(
+                    view()
+                        .w_full()
+                        .gap(px(4.0))
+                        .pt(px(4.0))
+                        .child(w::kv("粗筛并发", move || {
+                            format!("{}", s.config.get().coarse_concurrency)
+                        }))
+                        .child(w::kv("粗筛超时", move || {
+                            format!("{} ms", s.config.get().coarse_timeout_ms)
+                        }))
+                        .child(w::kv("精测 TopK", move || {
+                            format!("{}", s.config.get().fine_top_k)
+                        }))
+                        .child(w::kv("TLS 上限", move || {
+                            format!("{} ms", s.config.get().max_tls_ms)
+                        }))
+                        .child(w::kv("日志保留", move || {
+                            format!("{} 天", s.config.get().log_keep_days)
+                        }))
+                        .child(w::kv("配置文件", || Config::path().display().to_string())),
+                ),
+        )
+        .border_color(t.border)
 }

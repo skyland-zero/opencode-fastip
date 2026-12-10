@@ -58,6 +58,8 @@ pub struct Config {
 
     /// 手动应用前是否确认。
     pub confirm_before_apply: bool,
+    /// 界面动效（页面切换、指示器滑动等）。
+    pub ui_animations: bool,
     /// 开机自启。
     pub launch_at_login: bool,
     /// 日志保留天数。
@@ -90,6 +92,7 @@ impl Default for Config {
             consecutive_bad: 2,
 
             confirm_before_apply: true,
+            ui_animations: true,
             launch_at_login: false,
             log_keep_days: 7,
         }
@@ -183,6 +186,7 @@ mod tests {
         assert_eq!(c.fine_top_k, 64);
         assert!(c.guard_mode);
         assert!(c.confirm_before_apply);
+        assert!(c.ui_animations, "动效默认开");
         assert_eq!(c.interval().as_secs(), 1800);
     }
 

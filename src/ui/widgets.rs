@@ -3,6 +3,7 @@
 //! 全部走 `theme()` 语义色，暗色跟随系统自动生效。
 
 use nsh_base::theme;
+use nsh_core::element::Spring;
 use nsh_core::prelude::*;
 
 /// 圆角（用主题的 `radius`）。
@@ -75,7 +76,7 @@ pub fn badge(label: impl IntoReactive<SharedString>, color: AdaptiveColor) -> Vi
         .child(
             text(label)
                 .text_size(px(11.0))
-                .text_color(theme().background),
+                .text_color(theme().primary_foreground),
         )
 }
 
@@ -142,41 +143,58 @@ pub fn primary_button(label: impl IntoReactive<SharedString>) -> nsh_base::Butto
 /// 次按钮（描边）。
 pub fn ghost_button(label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {
     let t = theme();
+    let (border, hover_bg, press_bg) = (t.border, t.muted, t.border);
     nsh_base::button()
         .px(px(12.0))
         .py(px(8.0))
         .rounded(t.radius)
         .border_1()
-        .border_color(t.border)
+        .border_color(border)
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(press_bg))
         .child(text(label).text_size(px(13.0)))
 }
 
 /// 一个开关（自绘：`nsh/base` 的 `Switch` 没有自己的外观，
 /// 需要额外写一套 track/thumb 样式，这里直接做一个药丸按钮）。
+///
+/// `animate` 决定滑块是否用弹簧滑动（仍会尊重系统的减少动效）。
 pub fn switch_pill(
     checked: impl Fn() -> bool + Clone + 'static,
+    animate: bool,
     on_toggle: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     let t = theme();
-    let (primary, border, bg) = (t.primary, t.border, t.background);
+    let (primary, border, knob_on, knob_off) =
+        (t.primary, t.border, t.primary_foreground, t.foreground);
+    let slide = animated_value(if checked() { 18.0 } else { 0.0 });
     let on_bg = checked.clone();
-    let on_pad = checked.clone();
     let on_knob = checked.clone();
+    let on_press = checked.clone();
     nsh_base::button()
         .w(px(40.0))
         .h(px(22.0))
         .py(px(3.0))
+        .pl(px(3.0))
         .rounded_full()
-        .pl(move || if on_pad() { px(21.0) } else { px(3.0) })
         .bg(move || if on_bg() { primary } else { border })
         .child(
             view()
                 .w(px(16.0))
                 .h(px(16.0))
                 .rounded_full()
-                .bg(move || if on_knob() { bg } else { theme().card }),
+                .bind_translate_x(&slide)
+                .bg(move || if on_knob() { knob_on } else { knob_off }),
         )
-        .on_press(move || on_toggle())
+        .on_press(move || {
+            let target = if on_press() { 0.0 } else { 18.0 };
+            if animate && !reduce_motion() {
+                slide.spring(target, Spring::new(280.0).damping_ratio(0.85));
+            } else {
+                slide.set(target);
+            }
+            on_toggle();
+        })
 }
 
 /// 一个状态圆点。
