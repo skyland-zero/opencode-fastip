@@ -9,9 +9,9 @@
 //!
 //! 调用方用哪种格式进来，就转发到上游同一种协议；不做请求体/响应体转换。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
@@ -22,6 +22,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::{Value, json};
 
+use crate::gateway::agent;
 use crate::gateway::catalog::Catalog;
 use crate::gateway::config::{GatewayConfig, Stays};
 use crate::gateway::group;
@@ -34,6 +35,38 @@ const ENTRYPOINTS: [(&str, &str); 3] = [
     ("messages", "/v1/messages"),
 ];
 
+/// 一次路由尝试（含失败后转移的中间节点）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteTry {
+    pub member: String,
+    pub status: u16,
+    pub ms: u64,
+    pub error: String,
+}
+
+/// 最近一次路由结果，供概览页展示。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteEvent {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub agent: String,
+    pub agent_name: String,
+    pub session: String,
+    pub asked: String,
+    pub group: Option<String>,
+    /// 组的选路策略（中文标签）；直连模型为 None。
+    pub routing: Option<String>,
+    /// 按选路顺序排好的候选（本次实际会尝试的）。
+    pub members: Vec<String>,
+    pub tries: Vec<RouteTry>,
+    /// 最终响应的模型；全部失败时是最后一个尝试的模型。
+    pub final_model: String,
+    pub status: u16,
+    pub ms: u64,
+}
+
+const RECENT_MAX: usize = 64;
+
 /// 共享状态。
 pub struct GatewayState {
     pub config: RwLock<GatewayConfig>,
@@ -43,6 +76,9 @@ pub struct GatewayState {
     rounds: Mutex<BTreeMap<String, u64>>,
     /// 会话粘性：session id → 上次服务的成员。
     sessions: Mutex<BTreeMap<String, String>>,
+    /// 最近路由事件（尾部最新）。
+    recent: Mutex<VecDeque<RouteEvent>>,
+    seq: std::sync::atomic::AtomicU64,
 }
 
 impl GatewayState {
@@ -68,6 +104,24 @@ impl GatewayState {
             m.clear();
         }
         m.insert(session.to_string(), member.to_string());
+    }
+
+    /// 记录一条路由事件（最近 N 条，尾部最新）。
+    fn record(&self, ev: RouteEvent) {
+        let mut q = self.recent.lock().unwrap();
+        if q.len() >= RECENT_MAX {
+            q.pop_front();
+        }
+        q.push_back(ev);
+    }
+
+    /// 读取最近路由事件（按时间正序）。
+    pub fn recent_routes(&self) -> Vec<RouteEvent> {
+        self.recent.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
 }
 
@@ -105,7 +159,10 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
         upstream,
         rounds: Mutex::new(BTreeMap::new()),
         sessions: Mutex::new(BTreeMap::new()),
+        recent: Mutex::new(VecDeque::new()),
+        seq: std::sync::atomic::AtomicU64::new(0),
     });
+    crate::gateway::publish_state(st.clone());
 
     // 启动时拉一次目录；之后按间隔刷新。
     refresh_catalog(&st).await;
@@ -268,9 +325,12 @@ async fn completion(
     let cfg = st.config.read().unwrap().clone();
     let cat = st.catalog.read().unwrap().clone();
     let session = session_id(&headers, &v);
+    let client = agent::identify(&headers);
+    let started = Instant::now();
+    let seq = st.next_seq();
 
     // 组：解析成员并按策略排序；普通模型：就它一个。
-    let (group_id, members) = match asked.strip_prefix("group/") {
+    let (group_id, members, routing) = match asked.strip_prefix("group/") {
         Some(gid) => {
             let Some(g) = cfg.groups.iter().find(|g| g.id == gid) else {
                 return error_response(
@@ -326,7 +386,7 @@ async fn completion(
                     ),
                 );
             }
-            (Some(g.id.clone()), ordered)
+            (Some(g.id.clone()), ordered, Some(g.routing.label().to_string()))
         }
         None => {
             if !cfg.model_enabled(&asked) {
@@ -346,10 +406,11 @@ async fn completion(
                     ),
                 );
             }
-            (None, vec![asked.clone()])
+            (None, vec![asked.clone()], None)
         }
     };
 
+    let mut tries: Vec<RouteTry> = Vec::new();
     let mut last: Option<(u16, String, String)> = None; // 状态 / 正文 / 模型
     for (i, member) in members.iter().enumerate() {
         let entry = cat.get(member);
@@ -357,6 +418,7 @@ async fn completion(
         let proxy = cfg.proxy.use_proxy(member, group_id.as_deref(), limited);
         let mut b = v.clone();
         b["model"] = json!(member);
+        let t0 = Instant::now();
 
         match st.upstream.chat(&b, entry, protocol, proxy, &session).await {
             Ok(resp) => {
@@ -366,11 +428,53 @@ async fn completion(
                     if group_id.is_some() {
                         st.remember(&session, member);
                     }
+                    tries.push(RouteTry {
+                        member: member.clone(),
+                        status: status.as_u16(),
+                        ms: t0.elapsed().as_millis() as u64,
+                        error: String::new(),
+                    });
+                    st.record(RouteEvent {
+                        seq,
+                        ts_ms: crate::log::now_ms(),
+                        agent: client.id.clone(),
+                        agent_name: client.name.to_string(),
+                        session: session.clone(),
+                        asked: asked.clone(),
+                        group: group_id.clone(),
+                        routing: routing.clone(),
+                        members: members.clone(),
+                        tries,
+                        final_model: member.clone(),
+                        status: status.as_u16(),
+                        ms: started.elapsed().as_millis() as u64,
+                    });
                     return forward(resp).await;
                 }
                 let code = status.as_u16();
                 let text = truncate(&resp.text().await.unwrap_or_default(), 400);
+                tries.push(RouteTry {
+                    member: member.clone(),
+                    status: code,
+                    ms: t0.elapsed().as_millis() as u64,
+                    error: text.clone(),
+                });
                 if !retryable(code) || last_one {
+                    st.record(RouteEvent {
+                        seq,
+                        ts_ms: crate::log::now_ms(),
+                        agent: client.id.clone(),
+                        agent_name: client.name.to_string(),
+                        session: session.clone(),
+                        asked: asked.clone(),
+                        group: group_id.clone(),
+                        routing: routing.clone(),
+                        members: members.clone(),
+                        tries,
+                        final_model: member.clone(),
+                        status: code,
+                        ms: started.elapsed().as_millis() as u64,
+                    });
                     return error_response(
                         StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
                         "upstream_error",
@@ -382,7 +486,28 @@ async fn completion(
             }
             Err(e) => {
                 let msg = e.to_string();
+                tries.push(RouteTry {
+                    member: member.clone(),
+                    status: 0,
+                    ms: t0.elapsed().as_millis() as u64,
+                    error: truncate(&msg, 200),
+                });
                 if i + 1 == members.len() {
+                    st.record(RouteEvent {
+                        seq,
+                        ts_ms: crate::log::now_ms(),
+                        agent: client.id.clone(),
+                        agent_name: client.name.to_string(),
+                        session: session.clone(),
+                        asked: asked.clone(),
+                        group: group_id.clone(),
+                        routing: routing.clone(),
+                        members: members.clone(),
+                        tries,
+                        final_model: member.clone(),
+                        status: 0,
+                        ms: started.elapsed().as_millis() as u64,
+                    });
                     return error_response(StatusCode::BAD_GATEWAY, "upstream_unreachable", &msg);
                 }
                 log::warn!("{member} 请求失败，试下一个: {msg}");
@@ -391,6 +516,21 @@ async fn completion(
         }
     }
     let (code, text, member) = last.unwrap_or((502, "没有可用的成员".into(), String::new()));
+    st.record(RouteEvent {
+        seq,
+        ts_ms: crate::log::now_ms(),
+        agent: client.id,
+        agent_name: client.name.to_string(),
+        session,
+        asked,
+        group: group_id,
+        routing,
+        members,
+        tries,
+        final_model: member.clone(),
+        status: code,
+        ms: started.elapsed().as_millis() as u64,
+    });
     error_response(
         StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
         "upstream_error",
@@ -545,6 +685,8 @@ mod tests {
             upstream,
             rounds: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
+            recent: Mutex::new(VecDeque::new()),
+            seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -655,6 +797,37 @@ mod tests {
         cfg.enabled_models.push("deepseek-v4.1-flash".into());
         let (status, _) = post_json(state(cfg, cat()), body).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn a_request_is_recorded_with_its_agent_and_final_model() {
+        let mut cfg = GatewayConfig::default();
+        cfg.enabled_models.push("deepseek-v4.1-flash".into());
+        let st = state(cfg, cat());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("user-agent", "pi/0.4.0")
+            .header("x-opencode-session", "ses_a")
+            .body(Body::from(
+                r#"{"model":"deepseek-v4.1-flash","messages":[]}"#,
+            ))
+            .unwrap();
+        let res = router(st.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+
+        let events = st.recent_routes();
+        assert_eq!(events.len(), 1);
+        let e = &events[0];
+        assert_eq!(e.agent, "pi");
+        assert_eq!(e.agent_name, "Pi");
+        assert_eq!(e.session, "ses_a");
+        assert!(e.group.is_none());
+        assert_eq!(e.final_model, "deepseek-v4.1-flash");
+        assert_eq!(e.members, ["deepseek-v4.1-flash"]);
+        assert_eq!(e.tries.len(), 1);
+        assert_eq!(e.tries[0].member, "deepseek-v4.1-flash");
     }
 
     #[tokio::test]

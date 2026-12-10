@@ -9,6 +9,7 @@
 //!
 //! 组与目录的日志写到 `%LOCALAPPDATA%\opencode-fastip\gateway.log`。
 
+pub mod agent;
 pub mod catalog;
 pub mod config;
 pub mod group;
@@ -16,13 +17,33 @@ pub mod server;
 pub mod sync;
 pub mod upstream;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 static STARTED: OnceLock<()> = OnceLock::new();
+static STATE: OnceLock<Mutex<Option<Arc<server::GatewayState>>>> = OnceLock::new();
 
 /// 网关是否已经在本进程里启动过。
 pub fn started() -> bool {
     STARTED.get().is_some()
+}
+
+fn slot() -> &'static Mutex<Option<Arc<server::GatewayState>>> {
+    STATE.get_or_init(|| Mutex::new(None))
+}
+
+/// 注册运行中的网关状态（server 启动时调用）。
+pub(crate) fn publish_state(st: Arc<server::GatewayState>) {
+    *slot().lock().unwrap() = Some(st);
+}
+
+/// 最近路由事件（给 UI 读；网关未启动时为空）。
+pub fn recent_routes() -> Vec<server::RouteEvent> {
+    slot()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| s.recent_routes())
+        .unwrap_or_default()
 }
 
 /// 在后台线程里启动网关（应用启动时调用一次；重复调用无副作用）。

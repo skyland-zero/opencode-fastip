@@ -374,8 +374,14 @@ pub struct AppState {
     pub prompt_text: Signal<String>,
     /// 概览路由动画的进度（0..1 循环）。
     pub route_t: AnimatedValue,
+    /// 飞行包槽位（固定 3 个，避免重建画布）。
+    pub route_flights: [AnimatedValue; 3],
+    /// 网关收到新请求时的脉冲（0..1）。
+    pub route_pulse: AnimatedValue,
     /// 路由画布尺寸（`on_layout` 写入，绘制时读）。
     pub route_canvas: Signal<(f32, f32)>,
+    /// 最近的网关路由事件（尾部最新）。
+    pub route_events: Signal<Vec<crate::gateway::server::RouteEvent>>,
     buf: Stored<LogBuffer>,
     next_probe_at: Stored<u64>,
     consecutive_bad: Stored<u32>,
@@ -384,6 +390,26 @@ pub struct AppState {
     catalog_sync_at: Stored<u64>,
     breathing: Stored<bool>,
     route_running: Stored<bool>,
+    /// 每个飞行槽位的信息（失败包画成环）。
+    route_flight_info: Stored<[FlightInfo; 3]>,
+    /// 下一个要用的飞行槽位。
+    route_next_slot: Stored<usize>,
+    /// 已播报到的事件 seq。
+    route_seen: Stored<u64>,
+}
+
+/// 一个飞行包槽位的状态。
+#[derive(Clone, Default, PartialEq)]
+#[allow(dead_code)]
+pub struct FlightInfo {
+    pub seq: u64,
+    pub failed: bool,
+    /// 失败后有没有改试下一个成员。
+    pub retried: bool,
+    /// 来源 agent 的 id（用于上色）。
+    pub agent: String,
+    /// 来源行的竖直偏移（多个 agent 分行）。
+    pub offset: f32,
 }
 
 impl AppState {
@@ -446,7 +472,14 @@ impl AppState {
             prompt: signal(None),
             prompt_text: signal(String::new()),
             route_t: animated_value(0.0),
+            route_flights: [
+                animated_value(1.0),
+                animated_value(1.0),
+                animated_value(1.0),
+            ],
+            route_pulse: animated_value(1.0),
             route_canvas: signal((0.0, 0.0)),
+            route_events: signal(Vec::new()),
             buf: stored(LogBuffer::new(LOG_CAP)),
             next_probe_at: stored(crate::log::now_ms() + 5_000),
             consecutive_bad: stored(0),
@@ -454,6 +487,13 @@ impl AppState {
             catalog_sync_at: stored(0),
             breathing: stored(false),
             route_running: stored(false),
+            route_flight_info: stored([
+                FlightInfo::default(),
+                FlightInfo::default(),
+                FlightInfo::default(),
+            ]),
+            route_next_slot: stored(0),
+            route_seen: stored(0),
         };
 
         if created {
@@ -532,6 +572,120 @@ impl AppState {
                 self.route_t.set(0.0);
             }
         });
+    }
+
+    /// 拉取网关最近路由事件（只在概览页且网关运行时读）。
+    fn sync_route_events(&self) {
+        if self.tab.get() != Tab::Overview || !crate::gateway::started() {
+            return;
+        }
+        let mut next = crate::gateway::recent_routes();
+        if next.is_empty() {
+            return;
+        }
+        // 只保留最近 12 条给舞台和列表用。
+        if next.len() > 12 {
+            next.drain(0..next.len() - 12);
+        }
+        self.play_new_events(&next);
+        let changed = self
+            .route_events
+            .with(|cur| cur.last().map(|e| e.seq) != next.last().map(|e| e.seq));
+        if changed {
+            self.route_events.set(next);
+        }
+    }
+
+    /// 新事件到来时发一个飞行包（固定槽位轮转）和一个 hub 脉冲。
+    fn play_new_events(&self, events: &[crate::gateway::server::RouteEvent]) {
+        let newest = events.last().map(|e| e.seq).unwrap_or(0);
+        let mut fresh = Vec::new();
+        self.route_seen.with(|seen| {
+            if newest > *seen {
+                fresh = events
+                    .iter()
+                    .filter(|e| e.seq > *seen)
+                    .cloned()
+                    .collect();
+                *seen = newest;
+            }
+        });
+        if fresh.is_empty() {
+            return;
+        }
+        if !self.animates() {
+            // 关闭动效：包不可见（进度停在 1），不留残影。
+            for slot in &self.route_flights {
+                slot.set(1.0);
+            }
+            self.route_pulse.set(1.0);
+            return;
+        }
+        // 当前 agent 的分行（与画布一致：最新在前，最多 3 个）。
+        let mut agents: Vec<&str> = Vec::new();
+        for ev in events.iter().rev() {
+            if !agents.contains(&ev.agent.as_str()) {
+                agents.push(&ev.agent);
+            }
+            if agents.len() == 3 {
+                break;
+            }
+        }
+        let n = agents.len().max(1) as f32;
+        // 最多播最新的两条：回到概览时不把积压的事件一下全飞完。
+        for e in fresh.iter().rev().take(2).rev() {
+            let i = self.route_next_slot.with(|s| {
+                let i = *s;
+                *s = (i + 1) % self.route_flights.len();
+                i
+            });
+            let idx = agents.iter().position(|a| *a == e.agent).unwrap_or(0) as f32;
+            self.route_flight_info.with(|infos| {
+                infos[i] = FlightInfo {
+                    seq: e.seq,
+                    failed: e.status == 0 || e.status >= 400,
+                    retried: e.tries.len() > 1,
+                    agent: e.agent.clone(),
+                    offset: (idx - (n - 1.0) * 0.5) * 12.0,
+                };
+            });
+            let p = self.route_flights[i];
+            p.set(0.0);
+            let mut timing = KeyframeTiming::new(900.0);
+            timing.iterations = Some(1);
+            timing.easing = Easing::EaseOut;
+            p.keyframes([Keyframe::new(0.0), Keyframe::new(1.0)], timing);
+        }
+        self.route_pulse.set(0.0);
+        let mut timing = KeyframeTiming::new(500.0);
+        timing.iterations = Some(1);
+        timing.easing = Easing::EaseOut;
+        self.route_pulse
+            .keyframes([Keyframe::new(0.0), Keyframe::new(1.0)], timing);
+    }
+
+    /// 一个飞行槽位是不是失败包（失败画成环）。
+    pub fn flight_failed(&self, slot: usize) -> bool {
+        self.route_flight_info
+            .with(|infos| infos.get(slot).map(|i| i.failed).unwrap_or(false))
+    }
+
+    /// 一个飞行槽位的来源行偏移。
+    pub fn flight_offset(&self, slot: usize) -> f32 {
+        self.route_flight_info
+            .with(|infos| infos.get(slot).map(|i| i.offset).unwrap_or(0.0))
+    }
+
+    /// 一个飞行槽位的失败请求是否改试过下一个成员。
+    pub fn flight_retried(&self, slot: usize) -> bool {
+        self.route_flight_info
+            .with(|infos| infos.get(slot).map(|i| i.retried).unwrap_or(false))
+    }
+
+    /// 一个飞行槽位来自哪个 agent（用于上色）。
+    pub fn flight_agent(&self, slot: usize) -> String {
+        self.route_flight_info
+            .with(|infos| infos.get(slot).map(|i| i.agent.clone()).unwrap_or_default())
     }
 
     pub fn clear_logs(&self) {
@@ -627,6 +781,7 @@ impl AppState {
         self.gateway.set(cfg);
         self.refresh_provider_models();
         self.refresh_provider_status();
+        self.sync_route_events();
         self.log(Level::Info, Action::Config, "网关配置已保存");
         if running {
             self.log(Level::Skip, Action::Config, "网关已在运行，改动重启应用后生效");
@@ -1345,6 +1500,7 @@ impl AppState {
         self.tick_breath();
         // 目录变化同步不受探测暂停影响
         self.sync_catalog_changes();
+        self.sync_route_events();
         let now = crate::log::now_ms();
         let pause = self.pause.get();
 
