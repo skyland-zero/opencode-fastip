@@ -195,22 +195,24 @@ fn title_bar(st: AppState) -> impl IntoElement {
         )
 }
 
-/// 顶部三段导航（nsh 的 Tabs：指示器随选中项原生滑动）。
+/// 顶部三段导航（nsh 的 Tabs：下划线指示器随选中项原生滑动）。
 fn tab_bar(st: AppState) -> View {
     let t = theme();
-    let (primary, primary_fg, fg, border) =
-        (t.primary, t.primary_foreground, t.foreground, t.border);    view()
+    let (primary, fg, muted_fg, hover_bg) =
+        (t.primary, t.foreground, t.muted_foreground, t.muted);
+    view()
         .w_full()
-        .px(px(12.0))
-        .py(px(6.0))
+        .px(px(16.0))
         .child(
             nsh_base::tabs()
                 .flex_row()
                 .w_full()
+                .gap(px(4.0))
                 .indicator_style(move |s| {
-                    s.top(px(3.0))
-                        .bottom(px(3.0))
-                        .rounded(px(6.0))
+                    s.bottom(px(0.0))
+                        .h(px(3.0))
+                        .mx(px(17.0))
+                        .rounded_full()
                         .bg(primary)
                 })
                 .children(Tab::ALL.map(|tab| {
@@ -221,20 +223,18 @@ fn tab_bar(st: AppState) -> View {
                     };
                     let label_color = {
                         let selected = selected.clone();
-                        move || if selected() { primary_fg } else { fg }
+                        move || if selected() { fg } else { muted_fg }
                     };
                     nsh_base::tab()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .py(px(6.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(hover_bg))
                         .selected(selected)
                         .on_press(move |_: &()| s.switch_tab(tab))
                         .child(text(tab.label()).text_size(px(13.0)).text_color(label_color))
                 })),
         )
-        .border_b_1()
-        .border_color(border)
 }
 
 /// 调试用最小根组件（`OF_MINIMAL=1`），用于隔离窗口问题。
