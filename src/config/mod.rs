@@ -189,12 +189,26 @@ impl Config {
             *c = c.trim().to_ascii_uppercase();
         }
         self.colos.retain(|c| c.len() == 3 && c.chars().all(|ch| ch.is_ascii_uppercase()));
-        // 域名统一小写去空白
+        // 域名统一小写去空白，并限制在固定策略内
+        self.probe_domain = self.probe_domain.trim().to_ascii_lowercase();
+        if !hosts_core::is_pinned_domain(&self.probe_domain) {
+            self.probe_domain = DEFAULT_PROBE_DOMAIN.to_string();
+            fixed.push("probe_domain");
+        }
         for d in &mut self.hosts_entries {
             *d = d.trim().to_ascii_lowercase();
         }
         self.hosts_entries.retain(|d| !d.is_empty());
         self.hosts_entries.dedup();
+        let before = self.hosts_entries.len();
+        self.hosts_entries.retain(|d| hosts_core::is_pinned_domain(d));
+        if self.hosts_entries.len() != before {
+            fixed.push("hosts_entries");
+        }
+        if self.hosts_entries.is_empty() {
+            self.hosts_entries = DEFAULT_HOSTS_ENTRIES.iter().map(|s| s.to_string()).collect();
+            fixed.push("hosts_entries");
+        }
 
         fixed
     }
@@ -292,12 +306,31 @@ mod tests {
     fn sanitize_normalizes_colos_and_domains() {
         let mut c = Config {
             colos: vec!["sin".into(), " NRT ".into(), "toolong".into(), "H1".into()],
-            hosts_entries: vec![" OpenCode.AI ".into(), "".into(), "opencode.ai".into()],
+            hosts_entries: vec![
+                " OpenCode.AI ".into(),
+                "".into(),
+                "opencode.ai".into(),
+                "www.opencode.ai".into(),
+            ],
             ..Default::default()
         };
         c.sanitize();
         assert_eq!(c.colos, vec!["SIN", "NRT"]);
-        assert_eq!(c.hosts_entries, vec!["opencode.ai"]);
+        assert_eq!(c.hosts_entries, vec!["opencode.ai", "www.opencode.ai"]);
+    }
+
+    #[test]
+    fn sanitize_drops_domains_outside_pinned_policy() {
+        let mut c = Config {
+            probe_domain: "evil.example".into(),
+            hosts_entries: vec!["evil.example".into(), "api.opencode.ai".into()],
+            ..Default::default()
+        };
+        let fixed = c.sanitize();
+        assert_eq!(c.probe_domain, "opencode.ai");
+        assert_eq!(c.hosts_entries, vec!["api.opencode.ai"]);
+        assert!(fixed.contains(&"probe_domain"));
+        assert!(fixed.contains(&"hosts_entries"));
     }
 
     #[test]

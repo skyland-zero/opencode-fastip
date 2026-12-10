@@ -75,7 +75,12 @@ fn helper() -> PathBuf {
     panic!("找不到 apply-hosts.exe，先跑 `cargo build --bin apply-hosts`");
 }
 
-fn run_helper(pending: &Pending, hosts: &PathBuf, result: &PathBuf) -> ApplyResult {
+fn run_helper(
+    pending: &Pending,
+    hosts: &PathBuf,
+    result: &PathBuf,
+    work: &PathBuf,
+) -> ApplyResult {
     let pfile = result.with_file_name("pending.json");
     fs::write(&pfile, serde_json::to_vec_pretty(pending).unwrap()).unwrap();
 
@@ -83,6 +88,8 @@ fn run_helper(pending: &Pending, hosts: &PathBuf, result: &PathBuf) -> ApplyResu
         .arg(&pfile)
         .arg("--result")
         .arg(result)
+        .arg("--work-dir")
+        .arg(work)
         .arg("--hosts")
         .arg(hosts)
         .arg("--no-flush")
@@ -102,11 +109,10 @@ fn run_helper(pending: &Pending, hosts: &PathBuf, result: &PathBuf) -> ApplyResu
     serde_json::from_str(&text).expect("result.json 应是合法 JSON")
 }
 
-/// 把 pending 的备份/锁目录指向测试自己的临时目录，
+/// 每个测试用自己的临时目录当 `--work-dir`，
 /// 否则并行测试会争同一个全局锁（`E_BUSY`）。
-fn isolate(mut p: Pending, dir: &PathBuf) -> Pending {
-    p.backup_dir = Some(dir.to_string_lossy().into_owned());
-    p
+fn work_dir(dir: &PathBuf) -> PathBuf {
+    dir.join("work")
 }
 
 #[test]
@@ -142,11 +148,11 @@ fn decision_then_apply_writes_hosts_block() {
     assert_eq!(best.ip, "104.18.32.1");
 
     // ② 组装 pending 并落盘
-    let pending = isolate(build_pending("e2e-1", &best.ip, &cfg.hosts_entries), &dir);
+    let pending = build_pending("e2e-1", &best.ip, &cfg.hosts_entries);
     assert_eq!(pending.entries.len(), 3);
 
     // ③ helper 执行
-    let r = run_helper(&pending, &hosts, &result);
+    let r = run_helper(&pending, &hosts, &result, &work_dir(&dir));
     assert!(r.ok, "helper 应成功: {r:?}");
     assert_eq!(r.action, "inserted");
     assert_eq!(r.applied.len(), 3);
@@ -172,13 +178,14 @@ fn second_apply_is_idempotent() {
     fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
 
     let cfg = Config::default();
-    let pending = isolate(build_pending("e2e-2", "104.18.32.1", &cfg.hosts_entries), &dir);
+    let pending = build_pending("e2e-2", "104.18.32.1", &cfg.hosts_entries);
+    let work = work_dir(&dir);
 
-    let r1 = run_helper(&pending, &hosts, &result);
+    let r1 = run_helper(&pending, &hosts, &result, &work);
     assert_eq!(r1.action, "inserted");
     let after_first = fs::read_to_string(&hosts).unwrap();
 
-    let r2 = run_helper(&pending, &hosts, &result);
+    let r2 = run_helper(&pending, &hosts, &result, &work);
     assert_eq!(r2.action, "unchanged", "第二次应识别为无变化");
     let after_second = fs::read_to_string(&hosts).unwrap();
     assert_eq!(after_first, after_second, "文件不应被改写");
@@ -196,14 +203,15 @@ fn switching_ip_replaces_block_and_cleans_foreign_pin() {
     fs::write(&hosts, "172.64.153.71 opencode.ai\n127.0.0.1 localhost\n").unwrap();
 
     let cfg = Config::default();
-    let first = isolate(build_pending("e2e-3a", "104.18.32.1", &cfg.hosts_entries), &dir);
-    let r1 = run_helper(&first, &hosts, &result);
+    let work = work_dir(&dir);
+    let first = build_pending("e2e-3a", "104.18.32.1", &cfg.hosts_entries);
+    let r1 = run_helper(&first, &hosts, &result, &work);
     assert!(r1.ok);
     assert_eq!(r1.removed_foreign, 1, "旧 pin 应被清理");
 
     // 换成另一个 IP
-    let second = isolate(build_pending("e2e-3b", "172.64.40.1", &cfg.hosts_entries), &dir);
-    let r2 = run_helper(&second, &hosts, &result);
+    let second = build_pending("e2e-3b", "172.64.40.1", &cfg.hosts_entries);
+    let r2 = run_helper(&second, &hosts, &result, &work);
     assert_eq!(r2.action, "replaced");
 
     let text = fs::read_to_string(&hosts).unwrap();
@@ -223,7 +231,7 @@ fn helper_rejects_domain_outside_allow_list() {
     fs::write(&hosts, "127.0.0.1 localhost\n").unwrap();
     let before = fs::read_to_string(&hosts).unwrap();
 
-    let mut pending = isolate(build_pending("e2e-4", "1.2.3.4", &["opencode.ai".to_string()]), &dir);
+    let mut pending = build_pending("e2e-4", "1.2.3.4", &["opencode.ai".to_string()]);
     pending.entries.push(hosts_core::HostsEntry::new("1.2.3.4", "evil.example"));
 
     let pfile = dir.join("pending.json");
@@ -232,6 +240,8 @@ fn helper_rejects_domain_outside_allow_list() {
         .arg(&pfile)
         .arg("--result")
         .arg(&result)
+        .arg("--work-dir")
+        .arg(work_dir(&dir))
         .arg("--hosts")
         .arg(&hosts)
         .arg("--no-flush")

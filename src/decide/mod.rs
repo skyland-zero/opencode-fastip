@@ -104,6 +104,16 @@ pub struct Current {
     pub consecutive_better: u32,
 }
 
+/// 从候选池里挑出最优的合格样本（按 colo 偏好 + rank/score），不考虑当前绑定/节流。
+pub fn best_eligible(pool: &[Sample], cfg: &Config) -> Option<Sample> {
+    pool.iter()
+        .filter(|s| rules::colo_allowed(&s.colo, &cfg.colos))
+        .filter(|s| s.jitter_ms <= cfg.max_jitter_ms)
+        .filter(|s| s.score_ms() <= cfg.max_ttfb_ms)
+        .min_by_key(|s| (rules::colo_rank(&s.colo, &cfg.colos), s.rank_ms(), s.score_ms()))
+        .cloned()
+}
+
 /// 决策入口。
 ///
 /// `pool` 是本轮合格候选（已按任意顺序传入，这里会重新排序）。

@@ -77,6 +77,14 @@ fn submit(st: &AppState) {
         }
         PromptKind::AddDomain => {
             let d = value.to_ascii_lowercase();
+            if !hosts_core::is_pinned_domain(&d) {
+                st.log(
+                    crate::log::Level::Skip,
+                    crate::log::Action::Config,
+                    format!("域名 {d} 不在固定策略内（只允许 opencode.ai 及子域）"),
+                );
+                return;
+            }
             let mut cfg = st.config.get();
             if !cfg.hosts_entries.contains(&d) {
                 cfg.hosts_entries.push(d);
@@ -144,7 +152,9 @@ pub fn prompt_modal(st: AppState) -> impl IntoElement {
         {
             let st = st.clone();
             move || {
-                let p = st.prompt.get().unwrap();
+                let Some(p) = st.prompt.get() else {
+                    return view();
+                };
                 let t = theme();
                 let ring = t.ring;
                 let s_input = st.clone();

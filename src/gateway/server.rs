@@ -20,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::gateway::agent;
@@ -78,6 +79,9 @@ pub struct GatewayState {
     sessions: Mutex<BTreeMap<String, String>>,
     /// 最近路由事件（尾部最新）。
     recent: Mutex<VecDeque<RouteEvent>>,
+    /// 近 72 小时 token/TPS 记录。
+    metrics: Mutex<VecDeque<crate::gateway::metrics::UsageRecord>>,
+    metrics_writes: std::sync::atomic::AtomicU64,
     seq: std::sync::atomic::AtomicU64,
 }
 
@@ -120,6 +124,34 @@ impl GatewayState {
         self.recent.lock().unwrap().iter().cloned().collect()
     }
 
+    /// 记录一条用量指标（内存 + JSONL 持久化，保留 72 小时）。
+    fn record_metric(&self, rec: crate::gateway::metrics::UsageRecord) {
+        {
+            let mut q = self.metrics.lock().unwrap();
+            q.push_back(rec.clone());
+            let now = crate::log::now_ms();
+            crate::gateway::metrics::prune_records(&mut q, now);
+        }
+        if let Err(e) = crate::gateway::metrics::append_record(&rec) {
+            log::warn!("写入 gateway-usage.jsonl 失败: {e}");
+        }
+        let n = self
+            .metrics_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if n % 200 == 0 {
+            let snap = self.metrics.lock().unwrap().clone();
+            if let Err(e) = crate::gateway::metrics::compact_file(&snap) {
+                log::warn!("压缩 gateway-usage.jsonl 失败: {e}");
+            }
+        }
+    }
+
+    /// 获取 72 小时内的用量记录（按时间正序）。
+    pub fn recent_metrics(&self) -> Vec<crate::gateway::metrics::UsageRecord> {
+        self.metrics.lock().unwrap().iter().cloned().collect()
+    }
+
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
@@ -160,6 +192,8 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
         rounds: Mutex::new(BTreeMap::new()),
         sessions: Mutex::new(BTreeMap::new()),
         recent: Mutex::new(VecDeque::new()),
+        metrics: Mutex::new(crate::gateway::metrics::load_recent(crate::log::now_ms())),
+        metrics_writes: std::sync::atomic::AtomicU64::new(0),
         seq: std::sync::atomic::AtomicU64::new(0),
     });
     crate::gateway::publish_state(st.clone());
@@ -410,6 +444,24 @@ async fn completion(
         }
     };
 
+    // 流式 chat-completions 自动补 include_usage，确保能拿到 token 用量。
+    let mut v = v;
+    if protocol == "chat-completions" && v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false) {
+        let has = v
+            .get("stream_options")
+            .and_then(|o| o.get("include_usage"))
+            .and_then(|u| u.as_bool())
+            .is_some();
+        if !has {
+            if let Some(obj) = v.as_object_mut() {
+                let so = obj.entry("stream_options").or_insert_with(|| json!({}));
+                if let Some(so) = so.as_object_mut() {
+                    so.entry("include_usage").or_insert(json!(true));
+                }
+            }
+        }
+    }
+
     let mut tries: Vec<RouteTry> = Vec::new();
     let mut last: Option<(u16, String, String)> = None; // 状态 / 正文 / 模型
     for (i, member) in members.iter().enumerate() {
@@ -449,7 +501,24 @@ async fn completion(
                         status: status.as_u16(),
                         ms: started.elapsed().as_millis() as u64,
                     });
-                    return forward(resp).await;
+                    let rec = crate::gateway::metrics::UsageRecord {
+                        ts_ms: crate::log::now_ms(),
+                        asked_model: asked.clone(),
+                        model: member.clone(),
+                        group: group_id.clone(),
+                        agent: client.id.clone(),
+                        agent_name: client.name.to_string(),
+                        protocol: protocol.to_string(),
+                        status: status.as_u16(),
+                        stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
+                        total_ms: started.elapsed().as_millis() as u64,
+                        ttft_ms: None,
+                        prompt_tokens: None,
+                        completion_tokens: None,
+                        total_tokens: None,
+                        tps: None,
+                    };
+                    return forward(resp, st.clone(), rec, started).await;
                 }
                 let code = status.as_u16();
                 let text = truncate(&resp.text().await.unwrap_or_default(), 400);
@@ -563,8 +632,13 @@ async fn messages(
     completion(st, headers, body, "messages").await
 }
 
-/// 把上游响应（含流式正文）原样交给客户端。
-async fn forward(resp: reqwest::Response) -> Response {
+/// 把上游响应（含流式）原样交给客户端，同时旁路采集 token/TPS。
+async fn forward(
+    resp: reqwest::Response,
+    st: Arc<GatewayState>,
+    rec: crate::gateway::metrics::UsageRecord,
+    started: Instant,
+) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
     let request_id = resp
@@ -572,9 +646,40 @@ async fn forward(resp: reqwest::Response) -> Response {
         .get("x-request-id")
         .or_else(|| resp.headers().get("openai-request-id"))
         .cloned();
+    let is_sse = content_type
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
 
-    let stream = resp.bytes_stream();
-    let body = Body::from_stream(stream);
+    let tap = Arc::new(Mutex::new(TapState::default()));
+    let guard = Arc::new(Mutex::new(Some(TapGuard {
+        st: st.clone(),
+        rec,
+        started,
+        is_sse,
+        tap: tap.clone(),
+    })));
+
+    let upstream_stream = resp.bytes_stream();
+    let tap2 = tap.clone();
+    let stream = upstream_stream.map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            let mut t = tap2.lock().unwrap();
+            if t.first_byte_ms.is_none() && !bytes.is_empty() {
+                t.first_byte_ms = Some(started.elapsed().as_millis() as u64);
+            }
+            const MAX: usize = 64 * 1024;
+            t.tail.extend_from_slice(bytes);
+            if t.tail.len() > MAX {
+                let drop_n = t.tail.len() - MAX;
+                t.tail.drain(0..drop_n);
+            }
+        }
+        chunk
+    });
+
+    let body = Body::from_stream(GuardedStream { inner: stream, _guard: guard });
     let mut out = Response::new(body);
     *out.status_mut() = status;
     if let Some(ct) = content_type {
@@ -584,6 +689,67 @@ async fn forward(resp: reqwest::Response) -> Response {
         out.headers_mut().insert("x-request-id", id);
     }
     out
+}
+
+#[derive(Default)]
+struct TapState {
+    tail: Vec<u8>,
+    first_byte_ms: Option<u64>,
+}
+
+struct TapGuard {
+    st: Arc<GatewayState>,
+    rec: crate::gateway::metrics::UsageRecord,
+    started: Instant,
+    is_sse: bool,
+    tap: Arc<Mutex<TapState>>,
+}
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        let (tail, first_byte_ms) = {
+            let t = self.tap.lock().unwrap();
+            (t.tail.clone(), t.first_byte_ms)
+        };
+        let mut rec = self.rec.clone();
+        rec.total_ms = self.started.elapsed().as_millis() as u64;
+        rec.ttft_ms = first_byte_ms;
+        rec.stream = self.is_sse;
+        let (p, c, total) = if self.is_sse {
+            crate::gateway::metrics::parse_usage_from_sse_bytes(&tail)
+        } else {
+            crate::gateway::metrics::parse_usage_from_json_bytes(&tail)
+        };
+        rec.prompt_tokens = p;
+        rec.completion_tokens = c;
+        rec.total_tokens = total.or_else(|| match (p, c) { (Some(p), Some(c)) => Some(p + c), _ => None });
+        rec.tps = crate::gateway::metrics::UsageRecord::calc_tps(rec.completion_tokens, rec.total_ms, rec.ttft_ms);
+        self.st.record_metric(rec);
+    }
+}
+
+struct GuardedStream<S> {
+    inner: S,
+    _guard: Arc<Mutex<Option<TapGuard>>>,
+}
+
+impl<S, I, E> futures_util::Stream for GuardedStream<S>
+where
+    S: futures_util::Stream<Item = Result<I, E>> + Unpin,
+{
+    type Item = Result<I, E>;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let poll = std::pin::Pin::new(&mut self.inner).poll_next(cx);
+        if let std::task::Poll::Ready(None) = &poll {
+            if let Some(g) = self._guard.lock().unwrap().take() {
+                drop(g);
+            }
+        }
+        poll
+    }
 }
 
 // ------------------------------------------------------------ 工具
@@ -686,6 +852,8 @@ mod tests {
             rounds: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
             recent: Mutex::new(VecDeque::new()),
+            metrics: Mutex::new(VecDeque::new()),
+            metrics_writes: std::sync::atomic::AtomicU64::new(0),
             seq: std::sync::atomic::AtomicU64::new(0),
         })
     }

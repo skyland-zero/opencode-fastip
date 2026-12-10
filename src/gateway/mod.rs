@@ -13,18 +13,21 @@ pub mod agent;
 pub mod catalog;
 pub mod config;
 pub mod group;
+pub mod metrics;
 pub mod server;
 pub mod sync;
 pub mod upstream;
+pub mod usage;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-static STARTED: OnceLock<()> = OnceLock::new();
+static STARTED: AtomicBool = AtomicBool::new(false);
 static STATE: OnceLock<Mutex<Option<Arc<server::GatewayState>>>> = OnceLock::new();
 
-/// 网关是否已经在本进程里启动过。
+/// 网关是否已经在本进程里启动过（或正在启动）。
 pub fn started() -> bool {
-    STARTED.get().is_some()
+    STARTED.load(Ordering::SeqCst)
 }
 
 fn slot() -> &'static Mutex<Option<Arc<server::GatewayState>>> {
@@ -33,16 +36,33 @@ fn slot() -> &'static Mutex<Option<Arc<server::GatewayState>>> {
 
 /// 注册运行中的网关状态（server 启动时调用）。
 pub(crate) fn publish_state(st: Arc<server::GatewayState>) {
-    *slot().lock().unwrap() = Some(st);
+    match slot().lock() {
+        Ok(mut g) => *g = Some(st),
+        Err(poisoned) => *poisoned.into_inner() = Some(st),
+    }
 }
 
 /// 最近路由事件（给 UI 读；网关未启动时为空）。
 pub fn recent_routes() -> Vec<server::RouteEvent> {
-    slot()
-        .lock()
-        .unwrap()
+    let guard = match slot().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
         .as_ref()
         .map(|s| s.recent_routes())
+        .unwrap_or_default()
+}
+
+/// 最近 72 小时用量记录（给 UI 读；网关未启动时为空）。
+pub fn recent_metrics() -> Vec<metrics::UsageRecord> {
+    let guard = match slot().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard
+        .as_ref()
+        .map(|s| s.recent_metrics())
         .unwrap_or_default()
 }
 
@@ -57,7 +77,10 @@ pub fn start_default() {
         log::warn!("网关未启动：gateway.json 里没有 upstream_key");
         return;
     }
-    if STARTED.set(()).is_err() {
+    if STARTED
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return;
     }
     let spawned = std::thread::Builder::new()
@@ -70,14 +93,17 @@ pub fn start_default() {
                 Ok(rt) => rt,
                 Err(e) => {
                     log::error!("网关运行时创建失败: {e}");
+                    STARTED.store(false, Ordering::SeqCst);
                     return;
                 }
             };
             if let Err(e) = rt.block_on(server::serve(cfg)) {
                 log::error!("网关退出: {e}");
+                STARTED.store(false, Ordering::SeqCst);
             }
         });
     if let Err(e) = spawned {
         log::error!("网关线程启动失败: {e}");
+        STARTED.store(false, Ordering::SeqCst);
     }
 }

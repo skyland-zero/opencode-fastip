@@ -3,11 +3,12 @@
 //! 由计划任务以 `RunLevel = Highest` 拉起，主进程永远是普通权限。
 //!
 //! ```text
-//! apply-hosts.exe <pending.json> [--result <result.json>] [--dry-run]
-//!                              [--hosts <hosts path>] [--no-flush]
+//! apply-hosts.exe <pending.json> [--result <result.json>] [--work-dir <dir>]
+//!                              [--dry-run] [--hosts <hosts path>] [--no-flush]
 //! ```
 //!
-//! `--hosts` / `--no-flush` 是给"写入测试"和自测用的：不碰真 hosts 也能跑完整链路。
+//! `--work-dir` 由计划任务固定传入（ProgramData 下、只有管理员可写），
+//! 请求方不能指定备份/锁目录；`--hosts` / `--no-flush` 只给写入测试和自测用。
 //!
 //! 退出码：0 成功 · 1 失败（结果仍会写入 result.json）· 2 用法错误
 
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hosts_core::{ApplyResult, Pending, validate_hardened};
+use hosts_core::{ApplyResult, Pending, validate_pinned};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -32,20 +33,37 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Windows 的 hosts 路径。
-fn hosts_path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
+fn system_root() -> PathBuf {
+    std::env::var_os("SystemRoot")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join("drivers").join("etc").join("hosts")
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
 }
 
-/// 默认的备份/锁目录。
+/// Windows 的 hosts 路径。
+fn hosts_path() -> PathBuf {
+    system_root()
+        .join("System32")
+        .join("drivers")
+        .join("etc")
+        .join("hosts")
+}
+
+/// 默认的备份/锁目录（仅开发自测；计划任务会显式传 `--work-dir`）。
 fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("opencode-fastip")
+}
+
+/// 不可预测的临时文件名后缀，避免被预先放好的重解析点劫持。
+fn unique_nonce() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u64(now_ms());
+    h.write_u32(std::process::id());
+    h.finish()
 }
 
 /// 同一时刻只允许一个实例跑：用一个带超时的锁文件。
@@ -89,7 +107,8 @@ impl Drop for Guard {
 }
 
 fn flush_dns() -> Result<(), String> {
-    let mut cmd = Command::new("ipconfig");
+    // 用绝对路径，避免提权 helper 从 PATH 里跑到用户可写的同名程序。
+    let mut cmd = Command::new(system_root().join("System32").join("ipconfig.exe"));
     cmd.arg("/flushdns");
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -113,16 +132,43 @@ fn write_result(path: &Path, result: &ApplyResult) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    // 原子写
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json.as_bytes())?;
-    fs::rename(&tmp, path)
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("result.json");
+    // 原子写；create_new 避免跟随别人预先放好的符号链接/硬链接
+    let mut last_err = None;
+    for _ in 0..8 {
+        let tmp = path.with_file_name(format!(".{name}.{}.tmp", unique_nonce()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(mut f) => {
+                f.write_all(json.as_bytes())?;
+                f.sync_all()?;
+                drop(f);
+                return match fs::rename(&tmp, path) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        Err(e)
+                    }
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("无法创建临时结果文件")))
 }
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let Some(pending_path) = args.next() else {
-        eprintln!("用法: apply-hosts <pending.json> [--result <result.json>] [--dry-run]");
+        eprintln!(
+            "用法: apply-hosts <pending.json> [--result <result.json>] [--work-dir <dir>] \
+             [--dry-run] [--hosts <hosts path>] [--no-flush]"
+        );
         return ExitCode::from(2);
     };
     let pending_path = PathBuf::from(pending_path);
@@ -131,6 +177,7 @@ fn main() -> ExitCode {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("result.json");
+    let mut work_dir_override: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut no_flush = false;
     let mut hosts_override: Option<PathBuf> = None;
@@ -139,6 +186,11 @@ fn main() -> ExitCode {
             "--result" => {
                 if let Some(p) = args.next() {
                     result_path = PathBuf::from(p);
+                }
+            }
+            "--work-dir" => {
+                if let Some(p) = args.next() {
+                    work_dir_override = Some(PathBuf::from(p));
                 }
             }
             "--hosts" => {
@@ -159,21 +211,36 @@ fn main() -> ExitCode {
     let text = match fs::read_to_string(&pending_path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("读不到 {}: {e}", pending_path.display());
+            let mut r = ApplyResult::err(
+                "",
+                "E_READ",
+                format!("读不到 {}: {e}", pending_path.display()),
+            );
+            r.finished_at_ms = now_ms();
+            let _ = write_result(&result_path, &r);
             return ExitCode::from(1);
         }
     };
     let pending: Pending = match serde_json::from_str(&text) {
         Ok(p) => p,
         Err(e) => {
-            let r = ApplyResult::err("", "E_PARSE", format!("pending.json 解析失败: {e}"));
+            let request_id = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| {
+                    v.get("request_id")
+                        .and_then(|s| s.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_default();
+            let mut r = ApplyResult::err(request_id, "E_PARSE", format!("pending.json 解析失败: {e}"));
+            r.finished_at_ms = now_ms();
             let _ = write_result(&result_path, &r);
             return ExitCode::from(1);
         }
     };
 
-    // 校验（白名单在 helper 侧强制，不信任主进程）
-    if let Err(e) = validate_hardened(&pending.entries, &pending.allowed_domains) {
+    // 校验（域名策略固定在 helper 侧，不信任主进程）
+    if let Err(e) = validate_pinned(&pending.entries) {
         let mut r = ApplyResult::err(pending.request_id.clone(), "E_VALIDATE", e.to_string());
         r.finished_at_ms = now_ms();
         let _ = write_result(&result_path, &r);
@@ -189,13 +256,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // 单实例
-    let lock_dir = pending
-        .backup_dir
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(data_dir);
-    let Some(_guard) = Guard::acquire(&lock_dir) else {
+    // 单实例：目录由计划任务固定传入，请求方不能改
+    let work_dir = work_dir_override.unwrap_or_else(data_dir);
+    let Some(_guard) = Guard::acquire(&work_dir) else {
         let mut r = ApplyResult::err(
             pending.request_id.clone(),
             "E_BUSY",
@@ -208,7 +271,7 @@ fn main() -> ExitCode {
 
     // 落盘
     let hosts = hosts_override.unwrap_or_else(hosts_path);
-    let applied = hosts_core::apply(&hosts, &pending.entries, Some(&lock_dir), 5);
+    let applied = hosts_core::apply(&hosts, &pending.entries, Some(&work_dir), 5);
     let (action, removed_foreign) = match applied {
         Ok(v) => v,
         Err(e) => {

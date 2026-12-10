@@ -1,8 +1,8 @@
 //! hosts 块的解析、合并、校验。
 
 use hosts_core::{
-    ApplyResult, BlockAction, Error, HostsEntry, Pending, extract_block, merge, render_block,
-    validate_entries, validate_hardened,
+    ApplyResult, BlockAction, Error, HostsEntry, Pending, extract_block, is_pinned_domain, merge,
+    render_block, validate_entries, validate_hardened, validate_pinned,
 };
 
 fn e(ip: &str, domain: &str) -> HostsEntry {
@@ -174,6 +174,33 @@ fn enforces_allow_list() {
     assert!(validate_hardened(&[e("1.2.3.4", "opencode.ai")], &allowed).is_ok());
 }
 
+#[test]
+fn empty_allow_list_is_rejected() {
+    assert_eq!(
+        validate_hardened(&[e("1.2.3.4", "opencode.ai")], &[]),
+        Err(Error::EmptyAllowList)
+    );
+}
+
+#[test]
+fn pinned_policy_allows_opencode_subdomains() {
+    for d in ["opencode.ai", "www.opencode.ai", "api.opencode.ai", "a.b.opencode.ai"] {
+        assert!(is_pinned_domain(d), "{d} 应在固定策略内");
+        assert!(validate_pinned(&[e("1.2.3.4", d)]).is_ok());
+    }
+}
+
+#[test]
+fn pinned_policy_rejects_lookalike_domains() {
+    for d in ["evil.example", "opencode.ai.evil.com", "notopencode.ai"] {
+        assert!(!is_pinned_domain(d), "{d} 不应在固定策略内");
+        assert_eq!(
+            validate_pinned(&[e("1.2.3.4", d)]),
+            Err(Error::DomainNotAllowed(d.into()))
+        );
+    }
+}
+
 // ---------- 交换格式 ----------
 
 #[test]
@@ -181,8 +208,6 @@ fn pending_and_result_roundtrip() {
     let p = Pending {
         request_id: "r1".into(),
         entries: ours(),
-        allowed_domains: vec!["opencode.ai".into()],
-        backup_dir: None,
     };
     let json = serde_json::to_string(&p).unwrap();
     let back: Pending = serde_json::from_str(&json).unwrap();

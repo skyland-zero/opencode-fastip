@@ -81,17 +81,53 @@ fn target_group(st: AppState) -> View {
 }
 
 fn target_switch(st: AppState) -> View {
-    let s_active = st.clone();
+    let t = theme();
+    let (primary, secondary, accent_bg, primary_fg, fg, border) = (
+        t.primary,
+        t.secondary,
+        t.accent,
+        t.primary_foreground,
+        t.foreground,
+        t.border,
+    );
     view()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .children(Target::ALL.map(|t| {
+        .children(Target::ALL.map(|target| {
             let s = st.clone();
-            w::ghost_button(t.label()).on_press(move || s.provider_target.set(t))
+            let active = {
+                let s2 = st.clone();
+                move || s2.provider_target.get() == target
+            };
+            let a_bg = active.clone();
+            let a_fg = active.clone();
+            let a_hover = active.clone();
+            nsh_base::button()
+                .h(px(32.0))
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .rounded(w::control_radius())
+                .border_1()
+                .border_color(border)
+                .bg(move || if a_bg() { primary } else { secondary })
+                .hover(move |s| {
+                    if a_hover() {
+                        s.bg(primary.map(|c| c.darken(0.08)))
+                    } else {
+                        s.bg(accent_bg)
+                    }
+                })
+                .focus_visible(w::focus_visible_ring)
+                .child(
+                    text(target.label())
+                        .text_size(px(12.0))
+                        .text_color(move || if a_fg() { primary_fg } else { fg }),
+                )
+                .on_press(move || s.provider_target.set(target))
         }))
-        .child(w::dot(w::accent(), true))
-        .child(w::footnote(move || s_active.provider_target.get().label()))
 }
 
 fn path_list(st: AppState) -> View {

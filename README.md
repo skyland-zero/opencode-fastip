@@ -36,6 +36,9 @@ Cloudflare 边缘 IP 优选工具：常驻托盘，定期探测，把 `opencode.
 
 同时支持**手动**：随时点「立即检测」，看到结果再点「立即应用」。
 
+提权 helper 只接受 `opencode.ai` 及其子域，安装在 `Program Files`；计划任务通过固定的
+`--work-dir` 写备份，请求方不能指定写入路径。详见 [D31](docs/DECISIONS.md#d31--提权-helper-的信任边界加固不强调整体提权)。
+
 ## 文档
 
 | 文档 | 内容 |
@@ -71,17 +74,21 @@ cargo test --test live_probe -- --ignored --nocapture   # 真实网络（会打 
 # 4. helper 自测（不碰真 hosts）
 .\scripts\test-apply-hosts.ps1
 
-# 5. 注册提权计划任务（一次 UAC）
+# 5. 注册提权计划任务（一次 UAC；helper 安装到 Program Files，更新 helper 后需重跑）
+#    也可以启动应用后在「设置 → 提权任务」点「注册/修复」
 Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','scripts\bootstrap-task.ps1'
 
 # 6. 真实链路验证（会真的改 hosts）
 cargo test --test real_chain -- --ignored --nocapture
 
-# 7. 打包（出 zip；装了 Inno Setup 6 后同时出安装包）
-nsh package --target windows --icon assets/icon.png
+# 7. 打包（构建 helper、复制 bootstrap、生成管理员安装包）
+.\scripts\package.ps1
+# 产物：.nsh\out\opencode-fastip-setup.exe
+#       .nsh\out\opencode-fastip.zip（便携版，含 scripts\apply-hosts.exe）
+# 安装包是管理员安装：安装时自动注册计划任务；主程序以原用户身份启动。
 
 # Inno Setup 不在 PATH 里时，打包前先临时加进去：
-#   export PATH="$LOCALAPPDATA/Programs/Inno Setup 6:$PATH"
+#   $env:Path = "$env:LOCALAPPDATA\Programs\Inno Setup 6;$env:Path"
 ```
 
 ### 前置条件
@@ -105,7 +112,7 @@ nsh package --target windows --icon assets/icon.png
 | M5 自启 + 定时 + 日志 | ✅ 定时、日志裁剪、开机自启（接系统登录项，仅打包产物生效） |
 | M6 打包 | 🟡 `nsh package --target windows` 出目录 + zip；安装包需本机装 Inno Setup 6
 
-测试：**208 单测 + 4 端到端 + 8 需真实环境（默认忽略）**。精测已改为多轮 HTTP TTFB / 抖动 / EMA 评分（见 [D25](docs/DECISIONS.md#d25--精测从-tls-排序升级为多轮-http-ttfb--抖动--ema)）。
+测试：**251 单测 + 4 端到端 + 8 需真实环境（默认忽略）**。精测已改为多轮 HTTP TTFB / 抖动 / EMA 评分（见 [D25](docs/DECISIONS.md#d25--精测从-tls-排序升级为多轮-http-ttfb--抖动--ema)）。
 
 ## 网关（给 OpenCode Go 订阅做路由组）
 

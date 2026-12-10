@@ -36,7 +36,13 @@ pub fn load_or_default(path: &Path) -> Loaded {
             Err(_) => {
                 // 损坏：留个证据再回默认
                 let broken = path.with_extension("json.broken");
-                let _ = fs::rename(path, &broken);
+                if broken.exists() {
+                    let _ = fs::remove_file(&broken);
+                }
+                if fs::rename(path, &broken).is_err() {
+                    // Windows 上 rename 可能因占用失败；至少移走坏文件，避免每次都命中损坏内容。
+                    let _ = fs::remove_file(path);
+                }
                 let mut cfg = Config::default();
                 let fixed = cfg.sanitize();
                 Loaded {

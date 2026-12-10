@@ -195,6 +195,7 @@ fn title_bar(st: AppState) -> impl IntoElement {
     let s = st.clone();
     let breath = st.breath;
     nsh_base::title_bar()
+        .h(px(36.0))
         .px(px(12.0))
         .gap(px(8.0))
         .bg(t.background)
@@ -218,7 +219,9 @@ fn title_bar(st: AppState) -> impl IntoElement {
         )
 }
 
-/// 顶部三段导航（nsh 的 Tabs：下划线指示器随选中项原生滑动）。
+/// 顶部导航（Fluent 2 NavigationView 的 top 摆放：项高 40、指示条 2px）。
+///
+/// 位置固定在标题栏下方，不因 Fluent 化而改结构（见 DECISIONS 里的导航约束）。
 fn tab_bar(st: AppState) -> View {
     let t = theme();
     let (primary, fg, muted_fg, hover_bg) =
@@ -226,6 +229,8 @@ fn tab_bar(st: AppState) -> View {
     view()
         .w_full()
         .px(px(16.0))
+        .border_b_1()
+        .border_color(t.border)
         .child(
             nsh_base::tabs()
                 .flex_row()
@@ -233,8 +238,8 @@ fn tab_bar(st: AppState) -> View {
                 .gap(px(4.0))
                 .indicator_style(move |s| {
                     s.bottom(px(0.0))
-                        .h(px(3.0))
-                        .mx(px(17.0))
+                        .h(px(2.0))
+                        .mx(px(12.0))
                         .rounded_full()
                         .bg(primary)
                 })
@@ -249,10 +254,13 @@ fn tab_bar(st: AppState) -> View {
                         move || if selected() { fg } else { muted_fg }
                     };
                     nsh_base::tab()
+                        .h(px(32.0))
                         .px(px(12.0))
-                        .py(px(10.0))
-                        .rounded(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .rounded(widgets::control_radius())
                         .hover(move |s| s.bg(hover_bg))
+                        .focus_visible(widgets::focus_visible_ring)
                         .selected(selected)
                         .on_press(move |_: &()| s.switch_tab(tab))
                         .child(text(tab.label()).text_size(px(13.0)).text_color(label_color))

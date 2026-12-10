@@ -458,7 +458,7 @@ UI 自动化测试改由 `nsh-testing::Headless` 在 Rust 侧完成（`examples/
 
 **结论**
 1. 全量候选继续用 `/cdn-cgi/trace` 做 TCP/TLS/TTFB/colo/抖动测量。
-2. 前 `api_top_k`（默认 5）名额外跑 `GET /zen/go/v1/models`，带 gateway.json 里的
+2. 前 `api_top_k`（默认 5）名额外跑 `GET /inference/go/v1/models`，带 gateway.json 里的
    `upstream_key`，每候选 2 轮取中位数；**403 等区域限制也照记 TTFB**，只打标记。
 3. 前 `api_top_k` 名还各跑一次 `api_probe_model`（默认 `subq-savant-1.4-free`）
    最小 chat 请求；403 同样照记 TTFB，只打标记。
@@ -522,3 +522,67 @@ UI 自动化测试改由 `nsh-testing::Headless` 在 Rust 侧完成（`examples/
 | 用 UA 原文当节点名 | 又长又乱，且同一客户端的版本号会分裂成多个来源 |
 | 只显示"最近一次请求" | 并发时看不出是哪个 agent 在发，也看不出重试 |
 | 把事件推给 UI（channel/回调） | UI 已有每秒 tick，拉增量更简单且天然只在可见时工作 |
+
+---
+
+## D30 · Windows 视觉规范对齐 Fluent 2（导航保持顶部）
+
+**结论**
+1. 界面语言采用 Fluent 2（WinUI 3），继续用 NSH + 纯 Rust，不迁到 WinUI / Electron。
+2. 主题以 Fluent 语义 token 为基准（`FLUENT_THEME`），映射到 nsh 的 shadcn token；
+   圆角分级：控件 4、卡片/浮层 8；字体 Segoe UI Variable（Text / Display）。
+3. **导航栏固定在顶部**，不改成左侧 NavigationView、不折叠成菜单；
+   只按 Fluent 的 top 摆放模式调外观：项高 40、字号 14、指示条 2px。
+4. 动效取 Fluent Motion 的时长（250 / 150 / 300 / 100ms），曲线因 nsh 只提供
+   命名缓动而取最接近的枚举（标准用 `EaseOut`，重排用 `EaseInEaseOut`）。
+5. 间距按 4px 栅格。
+
+**理由**
+- 这是 Windows 上唯一的桌面目标，用户对系统原生控件有肌肉记忆；Fluent 让托盘
+  工具"不显眼"，而不显眼正是这类工具的需求。
+- 控件本来就是 nsh 原生自绘，主题只是一层 token，不需要换框架。
+- 导航在顶部是现有信息架构的核心（六页单窗口切换），Fluent 官方也支持
+  NavigationView 的 top 摆放，因此位置不动、只对齐样式。
+
+**否决**
+| 方案 | 理由 |
+|---|---|
+| Material 3 | Windows 上像安卓应用，与系统割裂 |
+| 自创皮肤 | 维护成本高，且没有原生感 |
+| 把导航改成左侧栏 | 440px 宽的窗口里左侧栏会挤占内容；用户明确要求保持顶部 |
+| 换成 WinUI 3 | 现有 UI、状态与网关都在 NSH/Rust 里，迁移成本远超收益 |
+
+---
+
+## D31 · 提权 helper 的信任边界加固（不强调整体提权）
+
+**结论**
+1. `apply-hosts.exe` 安装到 `%ProgramFiles%\opencode-fastip`，目录 ACL 只给
+   Administrators/SYSTEM 写权限，Users 只读/执行；计划任务不再执行用户可写目录里的 exe。
+2. helper 的域名策略固定为 `opencode.ai` 及其子域，**不接受请求自带的允许列表**；
+   `allowed_domains` 字段从 `Pending` 移除。
+3. 备份/锁/结果目录由计划任务通过 `--work-dir` / `--result` 固定传入
+   `%ProgramData%\opencode-fastip`；`Pending.backup_dir` 移除，请求方不能指定提权进程的写入路径。
+4. `task_status()` 查询任务 XML，旧版任务（无 `--work-dir`）显示为 `Outdated`，
+   提示重新跑一次 bootstrap，避免继续使用旧的不安全路径。
+5. UI 的“添加域名”与 `Config::sanitize()` 都限制在固定策略内；不在策略内的配置会被修正。
+6. 设置页增加“注册/修复”，通过 UAC 拉起 Program Files 里的 bootstrap 脚本；
+   不再要求用户手工去找用户可写目录里的脚本。
+
+**理由**
+- 原方案把 helper 放在 `%LOCALAPPDATA%\opencode-fastip\bin`，计划任务固定执行该路径。
+  任何当前用户进程都能替换 exe，再 `schtasks /Run` 获得最高权限进程；这等于绕过 UAC。
+- `pending.json` 是用户可写文件，原实现还让请求自带 `allowed_domains`，空列表直接放行；
+  这会让提权 helper 变成“任意域名写 hosts”的代理。
+- 备份/锁目录来自 `pending.backup_dir`，也让提权进程的写入路径可被请求控制。
+- 整体管理员运行能省掉 helper，但会让常驻网关、探测和 UI 全部进入管理员进程，
+  并把开机自启变成每次 UAC；对托盘工具不划算（见上一轮评估）。
+
+**否决**
+| 方案 | 理由 |
+|---|---|
+| 整个应用 `requireAdministrator` | 每次登录/启动 UAC；网关等大攻击面全部提权 |
+| helper 继续放 `%LOCALAPPDATA%` | 用户可替换 exe，计划任务等于免 UAC 的管理员执行入口 |
+| 请求里自带域名白名单 | 白名单由请求方控制，无法形成安全边界 |
+| 允许任意域名 | 本工具只需要 `opencode.ai`；任意域名会把提权 helper 变成通用 hosts 写入器 |
+| 每次应用弹 UAC | 自动应用每 N 分钟一次，体验不可接受 |

@@ -3,17 +3,15 @@
 use crate::block::HostsEntry;
 
 /// 主进程写好、由提权 helper 读取并执行。
+///
+/// 这里**只放请求内容**，不放路径或白名单：
+/// helper 的域名策略固定编译在二进制里，备份/锁目录由计划任务参数固定传入。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Pending {
     /// 请求 id，用于把 result 对回这次请求。
     pub request_id: String,
     /// 要写入的条目。
     pub entries: Vec<HostsEntry>,
-    /// 允许写的域名白名单（helper 侧强制校验）。
-    pub allowed_domains: Vec<String>,
-    /// 写入前把原文件备份到哪（留空则用默认规则）。
-    #[serde(default)]
-    pub backup_dir: Option<String>,
 }
 
 /// 提权 helper 执行完写回的结果。

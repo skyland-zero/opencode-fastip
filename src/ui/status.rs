@@ -196,6 +196,7 @@ pub fn current_card(st: AppState) -> View {
                             .unwrap_or_else(|| "—".to_string())
                     })
                     .text_size(px(24.0))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .font_family(mono_font),
                 )
                 .child(
@@ -427,9 +428,9 @@ fn row(sample: Sample, current_ip: Option<String>) -> View {
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .py(px(5.0))
+        .py(px(6.0))
         .px(px(4.0))
-        .rounded(px(6.0))
+        .rounded(w::control_radius())
         .when(is_current, |v| v.bg(t.muted))
         .child(view().w(px(16.0)).child(w::dot(
             if is_current { w::success() } else { t.border },
@@ -521,17 +522,35 @@ fn interval_button(
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     let t = theme();
-    let (primary, card, primary_fg, fg) =
-        (t.primary, t.card, t.primary_foreground, t.foreground);
+    let (primary, secondary, accent_bg, primary_fg, fg, border) = (
+        t.primary,
+        t.secondary,
+        t.accent,
+        t.primary_foreground,
+        t.foreground,
+        t.border,
+    );
     let a_bg = active.clone();
     let a_fg = active.clone();
+    let a_hover = active.clone();
     nsh_base::button()
+        .h(px(32.0))
         .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(w::control_radius())
         .border_1()
-        .border_color(t.border)
-        .bg(move || if a_bg() { primary } else { card })
+        .border_color(border)
+        .bg(move || if a_bg() { primary } else { secondary })
+        .hover(move |s| {
+            if a_hover() {
+                s.bg(primary.map(|c| c.darken(0.08)))
+            } else {
+                s.bg(accent_bg)
+            }
+        })
+        .focus_visible(w::focus_visible_ring)
         .child(
             text(format!("{minutes} 分"))
                 .text_size(px(12.0))

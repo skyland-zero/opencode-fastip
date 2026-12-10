@@ -81,6 +81,7 @@ fn toolbar(st: AppState) -> View {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(4.0))
                 .child(w::footnote("级别"))
@@ -103,6 +104,7 @@ fn toolbar(st: AppState) -> View {
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(4.0))
                 .child(w::footnote("动作"))
@@ -145,18 +147,26 @@ fn toolbar(st: AppState) -> View {
 
 fn filter_chip(
     label: String,
-    active: impl Fn() -> bool + 'static,
+    active: impl Fn() -> bool + Clone + 'static,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     let t = theme();
-    let a = active;
+    let (secondary, accent_bg, muted, border, fg) =
+        (t.secondary, t.accent, t.muted, t.border, t.foreground);
+    let a_bg = active.clone();
+    let a_hover = active;
     nsh_base::button()
-        .px(px(7.0))
-        .py(px(3.0))
-        .rounded(px(5.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(w::control_radius())
         .border_1()
-        .border_color(t.border)
-        .bg(move || if a() { t.muted } else { t.card })
-        .child(text(label).text_size(px(11.0)))
+        .border_color(border)
+        .bg(move || if a_bg() { accent_bg } else { secondary })
+        .hover(move |s| s.bg(if a_hover() { accent_bg } else { muted }))
+        .focus_visible(w::focus_visible_ring)
+        .child(text(label).text_size(px(12.0)).text_color(fg))
         .on_press(move || on_press())
 }

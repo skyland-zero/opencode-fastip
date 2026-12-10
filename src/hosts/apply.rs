@@ -12,6 +12,8 @@ use crate::config::Config;
 pub enum ApplyError {
     /// 计划任务还没注册（需要用户授权一次）。
     TaskMissing,
+    /// 计划任务还是旧版，需要重新跑一次 bootstrap。
+    TaskOutdated,
     /// 触发失败。
     Trigger(String),
     /// 写 pending 失败。
@@ -26,6 +28,10 @@ impl std::fmt::Display for ApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TaskMissing => write!(f, "提权任务未注册，需要一次性授权"),
+            Self::TaskOutdated => write!(
+                f,
+                "提权任务版本过旧，需要重新运行 bootstrap-task.ps1（一次 UAC）"
+            ),
             Self::Trigger(e) => write!(f, "触发计划任务失败: {e}"),
             Self::Write(e) => write!(f, "写 pending 失败: {e}"),
             Self::Timeout(d) => write!(f, "等待结果超时（{} 秒）", d.as_secs()),
@@ -60,8 +66,10 @@ pub fn apply_with<F>(timeout: Duration, build: F) -> Result<ApplyResult, ApplyEr
 where
     F: FnOnce(&str) -> std::io::Result<()>,
 {
-    if !elevate::task_exists() {
-        return Err(ApplyError::TaskMissing);
+    match elevate::task_status() {
+        elevate::TaskStatus::Ready => {}
+        elevate::TaskStatus::Missing => return Err(ApplyError::TaskMissing),
+        elevate::TaskStatus::Outdated => return Err(ApplyError::TaskOutdated),
     }
 
     // request id 用纳秒时间戳，避免与上一轮的结果混淆
@@ -83,6 +91,7 @@ where
 /// 轮询 `result.json` 直到拿到这次请求的结果。
 pub fn wait_for_result(request_id: &str, timeout: Duration) -> Result<ApplyResult, ApplyError> {
     let t0 = Instant::now();
+    let started_ms = crate::log::now_ms().saturating_sub(1_000);
     loop {
         if let Some(r) = super::read_result(request_id) {
             return if r.ok {
@@ -90,6 +99,13 @@ pub fn wait_for_result(request_id: &str, timeout: Duration) -> Result<ApplyResul
             } else {
                 Err(ApplyError::Helper(r))
             };
+        }
+        // apply-hosts 在读不到/解析不了 pending 时可能拿不到 request_id；
+        // 这类错误结果用空 request_id 写出，若是本次等待窗口内的新错误则直接返回。
+        if let Some(r) = super::read_result_any() {
+            if r.request_id.is_empty() && !r.ok && r.finished_at_ms >= started_ms {
+                return Err(ApplyError::Helper(r));
+            }
         }
         if t0.elapsed() >= timeout {
             return Err(ApplyError::Timeout(timeout));
@@ -116,11 +132,17 @@ mod tests {
     #[test]
     fn missing_task_is_reported_before_anything_else() {
         // 本机若已注册任务则跳过此断言（避免环境依赖）
-        if elevate::task_exists() {
+        if elevate::task_status() != elevate::TaskStatus::Missing {
             return;
         }
         let e = apply_now("1.2.3.4", &["opencode.ai".to_string()], Duration::from_secs(1));
         assert_eq!(e, Err(ApplyError::TaskMissing));
+    }
+
+    #[test]
+    fn outdated_task_has_clear_message() {
+        let e = ApplyError::TaskOutdated;
+        assert!(e.to_string().contains("bootstrap-task.ps1"));
     }
 
     #[test]

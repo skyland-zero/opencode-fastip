@@ -2,6 +2,11 @@
 
 日期：2026-12-09 · 真机验证（真的改了 hosts）
 
+> 2026-12-10 加固：helper 已改安装到 `%ProgramFiles%\opencode-fastip`，
+> 任务参数增加 `--work-dir %ProgramData%\opencode-fastip`，`result.json` 也放在
+> 该管理员目录；域名策略固定为 `opencode.ai` 及子域。本文档保留的是加固前的
+> 首次实测记录，路径以 [D31](DECISIONS.md) 和 `scripts/bootstrap-task.ps1` 为准。
+
 ---
 
 ## 1. 链路

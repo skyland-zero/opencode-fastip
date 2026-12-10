@@ -148,9 +148,14 @@ argv 分支无效。`cargo run` 的调试 exe 能读到 argv，但发布形态�
 计划任务只注册一次（一次 UAC），之后普通权限触发：
 
 ```
-任务名  opencode-fastip\ApplyHosts      RunLevel = Highest
-动作    "<安装目录>\apply-hosts.exe" "<dataDir>\pending.json"
+任务名  opencode-fastip\ApplyHosts      RunLevel = HighestAvailable
+动作    "%ProgramFiles%\opencode-fastip\apply-hosts.exe"
+        "<dataDir>\pending.json" --result "%ProgramData%\opencode-fastip\result.json"
+        --work-dir "%ProgramData%\opencode-fastip"
 ```
+
+helper 与备份目录都放在管理员-only 目录；helper 只允许 `opencode.ai` 及子域，
+请求方不能自带白名单或指定写入路径（D31）。
 
 打包需多一步（`nsh package` 不包含额外 bin）：
 
@@ -182,12 +187,13 @@ ISCC.exe .nsh\out\opencode-fastip.iss
 
 **`--apply-hosts` 的安全要求**
 1. 全局 mutex 单实例，防并发写坏
-2. 校验每行 `^(\d{1,3}\.){3}\d{1,3}\s+[a-z0-9.-]+$`，域名必须在白名单
+2. 校验每行 `^(\d{1,3}\.){3}\d{1,3}\s+[a-z0-9.-]+$`，域名固定为 `opencode.ai` 及子域
 3. 只替换 `# >>> opencode-fastip >>>` … `# <<< opencode-fastip <<<` 之间的块
 4. 写同目录临时文件 → `rename`（原子）
 5. 保留最近 5 份带时间戳的 `.bak`
 6. 任一步失败即回滚并写 `{ok:false, code, stderr}`
 7. 完成后 `ipconfig /flushdns`
+8. helper、备份/锁目录都在管理员-only 位置；请求不能指定路径
 
 ### 5.2 选优算法（防抖是重点）
 

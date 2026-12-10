@@ -14,7 +14,9 @@ pub use block::{BEGIN_MARKER, END_MARKER, HostsEntry, extract_block, render_bloc
 pub use file::{apply, read_best_effort, write_atomic};
 pub use merge::{BlockAction, MergeOutcome, merge};
 pub use pending::{ApplyResult, Pending};
-pub use validate::{Error, validate_entries, validate_hardened};
+pub use validate::{
+    Error, PINNED_DOMAIN, is_pinned_domain, validate_entries, validate_hardened, validate_pinned,
+};
 
 /// 本工具认领的块标记（写进 hosts 的注释行）。
 pub const TOOL: &str = "opencode-fastip";

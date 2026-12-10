@@ -382,12 +382,24 @@ pub struct AppState {
     pub route_canvas: Signal<(f32, f32)>,
     /// 最近的网关路由事件（尾部最新）。
     pub route_events: Signal<Vec<crate::gateway::server::RouteEvent>>,
+    /// OpenCode Go 额度/用量（最近一次成功拉取）。
+    pub gateway_usage: Signal<Option<crate::gateway::usage::GatewayUsage>>,
+    /// 额度拉取错误（成功后清空）。
+    pub gateway_usage_error: Signal<Option<String>>,
+    /// 额度是否正在刷新。
+    pub gateway_usage_loading: Signal<bool>,
+    /// 网关用量记录（最近 72 小时）。
+    pub gateway_metrics: Signal<Vec<crate::gateway::metrics::UsageRecord>>,
+    /// 用量统计窗口。
+    pub gateway_metrics_window: Signal<crate::gateway::metrics::UsageWindow>,
     buf: Stored<LogBuffer>,
     next_probe_at: Stored<u64>,
     consecutive_bad: Stored<u32>,
     consecutive_better: Stored<u32>,
     /// 已处理到的目录变化标记。
     catalog_sync_at: Stored<u64>,
+    /// 上次刷新额度的时间。
+    gateway_usage_at: Stored<u64>,
     breathing: Stored<bool>,
     route_running: Stored<bool>,
     /// 每个飞行槽位的信息（失败包画成环）。
@@ -461,7 +473,7 @@ impl AppState {
             log_action: signal(None),
             countdown: signal(cfg.interval_minutes * 60),
             pause: signal(PauseUntil::None),
-            task_ready: signal(elevate::task_exists()),
+            task_ready: signal(elevate::task_status().is_ready()),
             last_error: signal(None),
             win_open: signal(true),
             advanced_open: signal(false),
@@ -480,11 +492,17 @@ impl AppState {
             route_pulse: animated_value(1.0),
             route_canvas: signal((0.0, 0.0)),
             route_events: signal(Vec::new()),
+            gateway_usage: signal(None),
+            gateway_usage_error: signal(None),
+            gateway_usage_loading: signal(false),
+            gateway_metrics: signal(Vec::new()),
+            gateway_metrics_window: signal(crate::gateway::metrics::UsageWindow::Last24h),
             buf: stored(LogBuffer::new(LOG_CAP)),
             next_probe_at: stored(crate::log::now_ms() + 5_000),
             consecutive_bad: stored(0),
             consecutive_better: stored(0),
             catalog_sync_at: stored(0),
+            gateway_usage_at: stored(0),
             breathing: stored(false),
             route_running: stored(false),
             route_flight_info: stored([
@@ -523,7 +541,7 @@ impl AppState {
             s.log(
                 Level::Skip,
                 Action::Elevate,
-                "提权任务未注册，自动应用不可用（设置页可注册）",
+                "提权任务未就绪（未注册或版本过旧），自动应用不可用（设置页点「注册/修复」）",
             );
         }
         if let Some(c) = s.current.get() {
@@ -561,7 +579,7 @@ impl AppState {
         self.route_running.with(|running| {
             if should && !*running {
                 *running = true;
-                let mut timing = KeyframeTiming::new(1_800.0);
+                let mut timing = KeyframeTiming::new(super::motion::ROUTE_IDLE_MS);
                 timing.iterations = None;
                 timing.easing = Easing::Linear;
                 self.route_t
@@ -593,6 +611,20 @@ impl AppState {
             .with(|cur| cur.last().map(|e| e.seq) != next.last().map(|e| e.seq));
         if changed {
             self.route_events.set(next);
+        }
+    }
+
+    fn sync_gateway_metrics(&self) {
+        // 概览页才拉，避免无意义刷新；未启动也允许读空。
+        if self.tab.get() != Tab::Overview {
+            return;
+        }
+        let next = crate::gateway::recent_metrics();
+        let changed = self.gateway_metrics.with(|cur| {
+            cur.len() != next.len() || cur.last().map(|r| r.ts_ms) != next.last().map(|r| r.ts_ms)
+        });
+        if changed {
+            self.gateway_metrics.set(next);
         }
     }
 
@@ -651,13 +683,13 @@ impl AppState {
             });
             let p = self.route_flights[i];
             p.set(0.0);
-            let mut timing = KeyframeTiming::new(900.0);
+            let mut timing = KeyframeTiming::new(super::motion::ROUTE_FLIGHT_MS);
             timing.iterations = Some(1);
-            timing.easing = Easing::EaseOut;
+            timing.easing = super::motion::route_flight_easing();
             p.keyframes([Keyframe::new(0.0), Keyframe::new(1.0)], timing);
         }
         self.route_pulse.set(0.0);
-        let mut timing = KeyframeTiming::new(500.0);
+        let mut timing = KeyframeTiming::new(super::motion::ROUTE_PULSE_MS);
         timing.iterations = Some(1);
         timing.easing = Easing::EaseOut;
         self.route_pulse
@@ -1422,7 +1454,7 @@ impl AppState {
                     st.log(Level::Error, Action::Apply, format!("{e}"));
                     st.last_error.set(Some(e.to_string()));
                     st.phase.set(Phase::Error(e.to_string()));
-                    if matches!(e, ApplyError::TaskMissing) {
+                    if matches!(e, ApplyError::TaskMissing | ApplyError::TaskOutdated) {
                         st.task_ready.set(false);
                     }
                 }
@@ -1436,7 +1468,7 @@ impl AppState {
         });
     }
 
-    /// 手动"立即应用"：先决策，再走确认。
+    /// 手动“立即应用”：先决策，再走确认。
     pub fn apply_best_now(&self) {
         let cfg = self.config.get();
         let pool = self.candidates.get();
@@ -1446,26 +1478,39 @@ impl AppState {
         }
         let cur = self.current_input();
         let d = decide::decide(cur.as_ref(), &pool, &cfg);
-        match &d {
-            Decision::Apply { sample, .. } => {
-                // 手动应用不看节流：这是人的意图
-                let _ = sample;
+        match d {
+            Decision::Apply { .. } => {
+                // 手动应用不看节流：这是人的意图（由 apply_sample 走确认/执行）。
                 self.apply_sample(&d, true);
             }
-            Decision::Keep(_) => {
-                // 手动时即使"不够显著"也允许钉住最优
-                if let Some(best) = pool.first() {
-                    let forced = Decision::Apply {
-                        sample: best.clone(),
-                        reason: decide::Reason::SignificantlyBetter,
-                    };
+            Decision::Keep(reason) => {
+                // 手动时允许钉住当前最优合格候选，但必须经过与决策相同的过滤/优先级规则。
+                let Some(best) = decide::best_eligible(&pool, &cfg) else {
                     self.log(
-                        Level::Info,
+                        Level::Skip,
                         Action::Apply,
-                        format!("手动应用最优 {} ({})", best.ip, best.colo),
+                        format!("没有合格候选可应用（{}）", reason.text()),
                     );
-                    self.apply_sample(&forced, true);
+                    return;
+                };
+                if cur.as_ref().is_some_and(|c| c.ip == best.ip) {
+                    self.log(
+                        Level::Skip,
+                        Action::Apply,
+                        format!("当前已是最优 {} ({})", best.ip, best.colo),
+                    );
+                    return;
                 }
+                let forced = Decision::Apply {
+                    sample: best.clone(),
+                    reason: decide::Reason::SignificantlyBetter,
+                };
+                self.log(
+                    Level::Info,
+                    Action::Apply,
+                    format!("手动应用最优 {} ({})", best.ip, best.colo),
+                );
+                self.apply_sample(&forced, true);
             }
         }
     }
@@ -1486,6 +1531,58 @@ impl AppState {
         })
     }
 
+    // ------------------------------------------------------------ Go 额度
+
+    /// 刷新 OpenCode Go 用量（5 小时/周/月）。`force` 忽略 60s 节流。
+    pub fn refresh_gateway_usage(&self, force: bool) {
+        let cfg = self.gateway.get();
+        let key = cfg.upstream_key.trim().to_string();
+        if key.is_empty() {
+            self.gateway_usage_loading.set(false);
+            self.gateway_usage_error.set(None);
+            self.gateway_usage.set(None);
+            self.gateway_usage_at.with(|t| *t = 0);
+            return;
+        }
+        if self.gateway_usage_loading.get() {
+            return;
+        }
+        let now = crate::log::now_ms();
+        let last = self.gateway_usage_at.with(|t| *t);
+        if !force && now.saturating_sub(last) < 60_000 {
+            return;
+        }
+        let base = cfg.upstream_base.clone();
+        let proxy = if cfg.proxy.url.trim().is_empty() {
+            None
+        } else {
+            Some(cfg.proxy.url.clone())
+        };
+        let timeout = std::time::Duration::from_secs(cfg.request_timeout_seconds.max(10));
+        self.gateway_usage_loading.set(true);
+        self.gateway_usage_error.set(None);
+        let s = self.clone();
+        spawn(async move {
+            let result = async {
+                let up = crate::gateway::upstream::Upstream::new(&base, &key, proxy.as_deref(), timeout)
+                    .map_err(|e| e.to_string())?;
+                up.fetch_usage().await.map_err(|e| e.to_string())
+            }
+            .await;
+            match result {
+                Ok(usage) => {
+                    s.gateway_usage_at.with(|t| *t = crate::log::now_ms());
+                    s.gateway_usage.set(Some(usage));
+                    s.gateway_usage_error.set(None);
+                }
+                Err(e) => {
+                    s.gateway_usage_error.set(Some(e));
+                }
+            }
+            s.gateway_usage_loading.set(false);
+        });
+    }
+
     // ------------------------------------------------------------ 定时
 
     pub fn schedule_next(&self) {
@@ -1501,6 +1598,8 @@ impl AppState {
         // 目录变化同步不受探测暂停影响
         self.sync_catalog_changes();
         self.sync_route_events();
+        self.sync_gateway_metrics();
+        self.refresh_gateway_usage(false);
         let now = crate::log::now_ms();
         let pause = self.pause.get();
 

@@ -1,14 +1,20 @@
 //! 通用小部件：卡片、段标题、徽章、按钮。
 //!
-//! 全部走 `theme()` 语义色，暗色跟随系统自动生效。
+//! 全部走 `theme()` 语义色，暗色跟随系统自动生效。几何尺寸按 Fluent 2 的
+//! 控件规范：控件高 32、圆角 4；卡片圆角 8、内边距 16。
 
 use nsh_base::theme;
-use nsh_core::element::Spring;
+use nsh_core::element::StyleRefinement;
 use nsh_core::prelude::*;
 
-/// 圆角（用主题的 `radius`）。
+/// 圆角（用主题的 `radius`，即 Fluent 的卡片圆角 8）。
 pub fn radius() -> Points {
     theme().radius
+}
+
+/// Fluent 的控件圆角（按钮、输入框、徽章、导航项）。
+pub fn control_radius() -> Points {
+    px(super::theme::RADIUS_CONTROL)
 }
 
 /// 一张卡片：card 底色 + 细边框 + 圆角 + 内边距。
@@ -16,7 +22,7 @@ pub fn card() -> View {
     let t = theme();
     view()
         .w_full()
-        .p(px(14.0))
+        .p(px(16.0))
         .gap(px(8.0))
         .bg(t.card)
         .rounded(t.radius)
@@ -36,12 +42,13 @@ pub fn panel() -> View {
         .overflow_hidden()
 }
 
-/// 分区标题。
+/// 分区标题（Fluent 的 section header：14px semibold，主文字色）。
 pub fn section(title: impl IntoReactive<SharedString>) -> Text {
     let t = theme();
     text(title)
-        .text_size(px(13.0))
-        .text_color(t.muted_foreground)
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(t.foreground)
 }
 
 /// 次要文字。
@@ -66,16 +73,19 @@ pub fn mono(content: impl IntoReactive<SharedString>, size: f32) -> Text {
     )
 }
 
-/// 一枚小徽章。
+/// 一枚小徽章（Fluent Badge：12px）。
 pub fn badge(label: impl IntoReactive<SharedString>, color: AdaptiveColor) -> View {
     view()
         .px(px(6.0))
         .py(px(2.0))
-        .rounded(px(4.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .rounded(control_radius())
         .bg(color)
         .child(
             text(label)
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(theme().primary_foreground),
         )
 }
@@ -208,38 +218,85 @@ pub fn divider() -> View {
     view().w_full().h(px(1.0)).bg(theme().border)
 }
 
-/// 主按钮（实心）。
+/// 主按钮（Fluent Accent 样式：高 32、圆角 4）。
 pub fn primary_button(label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {
     let t = theme();
+    let (hover, press) = (
+        t.primary.map(|c| c.darken(0.08)),
+        t.primary.map(|c| c.darken(0.16)),
+    );
     nsh_base::button()
+        .h(px(32.0))
         .px(px(12.0))
-        .py(px(8.0))
-        .rounded(t.radius)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .rounded(control_radius())
         .bg(t.primary)
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press))
+        .focus_visible(focus_visible_ring)
         .child(
             text(label)
-                .text_size(px(13.0))
+                .text_size(px(14.0))
                 .text_color(t.primary_foreground),
         )
 }
 
-/// 次按钮（描边）。
+/// 次按钮（Fluent Standard 样式：填充 + 描边，高 32、圆角 4）。
 pub fn ghost_button(label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {
     let t = theme();
-    let (border, hover_bg, press_bg) = (t.border, t.muted, t.border);
+    let (bg, border, hover_bg, press_bg, fg) = (t.secondary, t.border, t.accent, t.muted, t.foreground);
     nsh_base::button()
+        .h(px(32.0))
         .px(px(12.0))
-        .py(px(8.0))
-        .rounded(t.radius)
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .rounded(control_radius())
+        .bg(bg)
         .border_1()
         .border_color(border)
+        .hover(move |s| s.bg(hover_bg).border_color(border))
+        .active(move |s| s.bg(press_bg).border_color(border))
+        .focus_visible(focus_visible_ring)
+        .child(text(label).text_size(px(14.0)).text_color(fg))
+}
+
+/// 无边框按钮（Fluent Subtle 样式）：平时透明，hover 才出底色。
+pub fn subtle_button(label: impl IntoReactive<SharedString>) -> nsh_base::ButtonElement {
+    let t = theme();
+    let (hover_bg, press_bg, fg) = (t.muted, t.secondary, t.foreground);
+    nsh_base::button()
+        .h(px(32.0))
+        .px(px(8.0))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .rounded(control_radius())
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(press_bg))
-        .child(text(label).text_size(px(13.0)))
+        .focus_visible(focus_visible_ring)
+        .child(text(label).text_size(px(14.0)).text_color(fg))
+}
+
+/// Fluent 风格的键盘焦点视觉：1px 主文字色外描边，向外偏移 2px。
+///
+/// 外圈超出边界时，nsh 会自动把它画到内侧（被裁剪时 `draw_inside`），
+/// 所以滚动容器里的控件也不会丢焦点。
+pub fn focus_visible_ring(s: StyleRefinement) -> StyleRefinement {
+    s.outline(px(1.0))
+        .outline_color(theme().foreground)
+        .outline_offset(px(2.0))
 }
 
 /// 一个开关（自绘：`nsh/base` 的 `Switch` 没有自己的外观，
 /// 需要额外写一套 track/thumb 样式，这里直接做一个药丸按钮）。
+///
+/// Fluent ToggleSwitch 的规格：轨道 40×20、圆钮 12。
 ///
 /// `animate` 决定滑块是否用弹簧滑动（仍会尊重系统的减少动效）。
 pub fn switch_pill(
@@ -249,30 +306,32 @@ pub fn switch_pill(
 ) -> nsh_base::ButtonElement {
     let t = theme();
     let (primary, border, knob_on, knob_off) =
-        (t.primary, t.border, t.primary_foreground, t.foreground);
-    let slide = animated_value(if checked() { 18.0 } else { 0.0 });
+        (t.primary, t.input, t.primary_foreground, t.foreground);
+    let travel = 20.0;
+    let slide = animated_value(if checked() { travel } else { 0.0 });
     let on_bg = checked.clone();
     let on_knob = checked.clone();
     let on_press = checked.clone();
     nsh_base::button()
         .w(px(40.0))
-        .h(px(22.0))
-        .py(px(3.0))
-        .pl(px(3.0))
+        .h(px(20.0))
+        .py(px(4.0))
+        .pl(px(4.0))
         .rounded_full()
         .bg(move || if on_bg() { primary } else { border })
+        .focus_visible(focus_visible_ring)
         .child(
             view()
-                .w(px(16.0))
-                .h(px(16.0))
+                .w(px(12.0))
+                .h(px(12.0))
                 .rounded_full()
                 .bind_translate_x(&slide)
                 .bg(move || if on_knob() { knob_on } else { knob_off }),
         )
         .on_press(move || {
-            let target = if on_press() { 0.0 } else { 18.0 };
+            let target = if on_press() { 0.0 } else { travel };
             if animate && !reduce_motion() {
-                slide.spring(target, Spring::new(280.0).damping_ratio(0.85));
+                slide.spring(target, super::motion::switch_spring());
             } else {
                 slide.set(target);
             }

@@ -14,8 +14,10 @@ pub enum Error {
     BadIp(String),
     /// 域名不合法。
     BadDomain(String),
-    /// 域名不在 pending 声明的白名单里。
+    /// 域名不在允许列表里。
     DomainNotAllowed(String),
+    /// 允许列表为空（生产模式下不允许“放行一切”）。
+    EmptyAllowList,
     /// 条目数超上限（防止被当成大文件写爆 hosts）。
     TooMany(usize),
     /// 同一个域名出现了多次。
@@ -29,6 +31,7 @@ impl fmt::Display for Error {
             Self::BadIp(ip) => write!(f, "非法 IP: {ip}"),
             Self::BadDomain(d) => write!(f, "非法域名: {d}"),
             Self::DomainNotAllowed(d) => write!(f, "域名不在白名单: {d}"),
+            Self::EmptyAllowList => write!(f, "域名白名单为空"),
             Self::TooMany(n) => write!(f, "条目过多: {n}"),
             Self::DuplicateDomain(d) => write!(f, "域名重复: {d}"),
         }
@@ -39,6 +42,22 @@ impl std::error::Error for Error {}
 
 /// 条目数量上限。
 pub const MAX_ENTRIES: usize = 64;
+
+/// 本工具只负责把 opencode.ai 及其子域钉到优选 IP。
+///
+/// 这是提权 helper 的固定能力边界：请求方不能自带白名单，
+/// 否则任何本机进程都能借提权 helper 改任意域名的 hosts。
+pub const PINNED_DOMAIN: &str = "opencode.ai";
+
+/// 域名是否落在固定策略内：`opencode.ai` 或 `*.opencode.ai`。
+///
+/// 用 label 边界判断，`opencode.ai.evil.com` / `notopencode.ai` 都不算。
+pub fn is_pinned_domain(s: &str) -> bool {
+    s == PINNED_DOMAIN
+        || (s.len() > PINNED_DOMAIN.len() + 1
+            && s.ends_with(PINNED_DOMAIN)
+            && s.as_bytes()[s.len() - PINNED_DOMAIN.len() - 1] == b'.')
+}
 
 /// 校验条目本身是否合法（不看白名单）。
 pub fn validate_entries(entries: &[HostsEntry]) -> Result<(), Error> {
@@ -66,15 +85,28 @@ pub fn validate_entries(entries: &[HostsEntry]) -> Result<(), Error> {
 
 /// 白名单校验 + 条目校验。
 ///
-/// `allowed` 为空表示"不限制域名"（仅用于开发自测），
-/// helper 在提权模式下收到的 pending 一定带着非空白名单。
+/// 空 `allowed` 直接拒绝：生产路径不允许“放行一切”。
+/// 需要固定策略时用 [`validate_pinned`]。
 pub fn validate_hardened(entries: &[HostsEntry], allowed: &[String]) -> Result<(), Error> {
     validate_entries(entries)?;
     if allowed.is_empty() {
-        return Ok(());
+        return Err(Error::EmptyAllowList);
     }
     for e in entries {
         if !allowed.iter().any(|a| a.eq_ignore_ascii_case(&e.domain)) {
+            return Err(Error::DomainNotAllowed(e.domain.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// helper 在生产模式下使用的固定策略：只允许 `opencode.ai` 及其子域。
+///
+/// 不读取请求里的任何白名单字段——能力边界必须编译在 helper 里。
+pub fn validate_pinned(entries: &[HostsEntry]) -> Result<(), Error> {
+    validate_entries(entries)?;
+    for e in entries {
+        if !is_pinned_domain(&e.domain) {
             return Err(Error::DomainNotAllowed(e.domain.clone()));
         }
     }

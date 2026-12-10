@@ -64,30 +64,48 @@ fn system_group(st: AppState) -> View {
                 "提权任务",
                 move || {
                     if s_task.task_ready.get() {
-                        "已注册，可自动写入 hosts".to_string()
+                        "已就绪，可自动写入 hosts".to_string()
                     } else {
-                        "未注册：需要一次管理员授权（scripts\\bootstrap-task.ps1）".to_string()
+                        "未就绪：点「注册/修复」，需要一次管理员授权（UAC）".to_string()
                     }
                 },
                 {
-                    let s = st.clone();
-                    w::ghost_button("重新检查").on_press(move || {
-                        let ready = crate::hosts::elevate::task_exists();
-                        s.task_ready.set(ready);
-                        s.log(
-                            if ready {
-                                crate::log::Level::Info
-                            } else {
-                                crate::log::Level::Skip
-                            },
-                            crate::log::Action::Elevate,
-                            if ready {
-                                "提权任务已就绪"
-                            } else {
-                                "提权任务仍未注册，见 scripts/bootstrap-task.ps1"
-                            },
-                        );
-                    })
+                    let s_recheck = st.clone();
+                    let s_boot = st.clone();
+                    view()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(w::ghost_button("注册/修复").on_press(move || {
+                            match crate::hosts::elevate::run_bootstrap() {
+                                Ok(()) => s_boot.log(
+                                    crate::log::Level::Info,
+                                    crate::log::Action::Elevate,
+                                    "已请求管理员授权；完成后点「重新检查」",
+                                ),
+                                Err(e) => s_boot.log(
+                                    crate::log::Level::Error,
+                                    crate::log::Action::Elevate,
+                                    e,
+                                ),
+                            }
+                        }))
+                        .child(w::ghost_button("重新检查").on_press(move || {
+                            let ready = crate::hosts::elevate::task_status().is_ready();
+                            s_recheck.task_ready.set(ready);
+                            s_recheck.log(
+                                if ready {
+                                    crate::log::Level::Info
+                                } else {
+                                    crate::log::Level::Skip
+                                },
+                                crate::log::Action::Elevate,
+                                if ready {
+                                    "提权任务已就绪"
+                                } else {
+                                    "提权任务仍未就绪：未注册或版本过旧，点「注册/修复」"
+                                },
+                            );
+                        }))
                 },
             ),
         ],

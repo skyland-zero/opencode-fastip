@@ -9,7 +9,7 @@
 //! ```
 //!
 //! 这个测试会**真的改 hosts**（把当前 pin 的 IP 转成本工具的托管块）。
-//! helper 会先备份到 `%LOCALAPPDATA%\opencode-fastip\hosts.bak.*`。
+//! helper 会先备份到计划任务传入的 `--work-dir`（默认 `%ProgramData%\opencode-fastip`）。
 
 use std::fs;
 use std::thread::sleep;
@@ -30,9 +30,10 @@ fn hosts_path() -> std::path::PathBuf {
 #[test]
 #[ignore = "会真的改 hosts，需先注册计划任务"]
 fn real_task_chain_writes_hosts() {
-    assert!(
-        elevate::task_exists(),
-        "计划任务未注册，先跑 scripts/bootstrap-task.ps1"
+    assert_eq!(
+        elevate::task_status(),
+        elevate::TaskStatus::Ready,
+        "计划任务未注册或版本过旧，先跑 scripts/bootstrap-task.ps1"
     );
 
     let cfg = Config::default();
@@ -83,7 +84,11 @@ fn real_task_chain_writes_hosts() {
 #[test]
 #[ignore = "需要已注册的计划任务"]
 fn task_is_registered_with_highest_runlevel() {
-    assert!(elevate::task_exists(), "计划任务未注册");
+    assert_eq!(
+        elevate::task_status(),
+        elevate::TaskStatus::Ready,
+        "计划任务未注册或版本过旧"
+    );
     // schtasks 导出的 XML 里应带 HighestAvailable
     let out = std::process::Command::new("schtasks")
         .args(["/Query", "/TN", elevate::TASK_NAME, "/XML"])

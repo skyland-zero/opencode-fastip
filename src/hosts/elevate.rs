@@ -3,6 +3,7 @@
 //! 只做"普通权限能做的事"：`schtasks` 的查询与运行。
 //! 注册需要管理员，走 `scripts/bootstrap-task.ps1`（一次 UAC）。
 
+use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(windows)]
@@ -15,19 +16,101 @@ const NO_WINDOW: u32 = 0x0800_0000;
 /// 计划任务名。
 pub const TASK_NAME: &str = "opencode-fastip\\ApplyHosts";
 
-/// 任务是否已注册。
-pub fn task_exists() -> bool {
-    let mut cmd = Command::new("schtasks");
-    cmd.args(["/Query", "/TN", TASK_NAME]);
+fn system_root() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+fn schtasks_path() -> PathBuf {
+    system_root().join("System32").join("schtasks.exe")
+}
+
+fn powershell_path() -> PathBuf {
+    system_root()
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+/// 提权任务的可用状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    /// 任务不存在。
+    Missing,
+    /// 任务存在，但还是旧版（helper 在用户可写目录 / 没有固定 work-dir）。
+    Outdated,
+    /// 任务已按新的信任边界注册。
+    Ready,
+}
+
+impl TaskStatus {
+    pub fn is_ready(self) -> bool {
+        self == Self::Ready
+    }
+}
+
+fn decode_xml(bytes: &[u8]) -> String {
+    // `schtasks /XML` 常输出 UTF-16 LE（带 BOM）；也有环境输出 UTF-8。
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // 有些环境不带 BOM，但 ASCII XML 里会出现大量 0 字节。
+    let zeros = bytes.iter().take(64).filter(|&&b| b == 0).count();
+    if zeros > 8 {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn task_xml_is_ready(xml: &str) -> bool {
+    xml.contains("apply-hosts.exe")
+        && xml.contains("--work-dir")
+        && xml.contains("HighestAvailable")
+}
+
+/// 查询任务 XML，并按新版动作参数判断是否就绪。
+pub fn task_status() -> TaskStatus {
+    let mut cmd = Command::new(schtasks_path());
+    cmd.args(["/Query", "/TN", TASK_NAME, "/XML"]);
     #[cfg(windows)]
     cmd.creation_flags(NO_WINDOW);
-    let out = cmd.output();
-    matches!(out, Ok(o) if o.status.success())
+    let out = match cmd.output() {
+        Ok(o) if o.status.success() => o,
+        _ => return TaskStatus::Missing,
+    };
+    let xml = decode_xml(&out.stdout);
+    if task_xml_is_ready(&xml) {
+        TaskStatus::Ready
+    } else {
+        TaskStatus::Outdated
+    }
+}
+
+/// 任务是否存在（不判断是否为新版）。
+pub fn task_exists() -> bool {
+    task_status() != TaskStatus::Missing
 }
 
 /// 触发任务（普通权限即可，任务本身带 Highest）。
 pub fn run_task() -> Result<(), String> {
-    let mut cmd = Command::new("schtasks");
+    let mut cmd = Command::new(schtasks_path());
     cmd.args(["/Run", "/TN", TASK_NAME]);
     #[cfg(windows)]
     cmd.creation_flags(NO_WINDOW);
@@ -43,6 +126,49 @@ pub fn run_task() -> Result<(), String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ))
     }
+}
+
+/// 找到 bootstrap-task.ps1：打包后在 `{app}\scripts`，开发时在仓库 `scripts`。
+pub fn bootstrap_script_path() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("scripts").join("bootstrap-task.ps1");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let dev = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("bootstrap-task.ps1");
+    dev.is_file().then_some(dev)
+}
+
+/// 通过 UAC 拉起 bootstrap 脚本（用户仍会看到一次 UAC 确认）。
+pub fn run_bootstrap() -> Result<(), String> {
+    let script =
+        bootstrap_script_path().ok_or_else(|| "找不到 scripts\\bootstrap-task.ps1".to_string())?;
+    // 路径会嵌进单引号包住的 -ArgumentList，单引号需要按 PowerShell 规则转义。
+    let path = script.display().to_string().replace('\'', "''");
+    let ps = powershell_path();
+    let command = format!(
+        "Start-Process -Verb RunAs -FilePath \"{}\" -ArgumentList \
+         '-NoProfile -ExecutionPolicy Bypass -File \"{path}\"'",
+        ps.display()
+    );
+    let mut cmd = Command::new(ps);
+    cmd.args([
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        &command,
+    ]);
+    #[cfg(windows)]
+    cmd.creation_flags(NO_WINDOW);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("启动管理员授权失败: {e}"))
 }
 
 /// 生成注册命令（给 UI 的"需要授权"提示用，用户可复制粘贴）。
@@ -71,8 +197,34 @@ mod tests {
     #[test]
     fn run_task_fails_gracefully_when_missing() {
         // 本机还没注册任务时应返回 Err 而不是 panic
-        if !task_exists() {
+        if task_status() == TaskStatus::Missing {
             assert!(run_task().is_err());
         }
+    }
+
+    #[test]
+    fn decodes_utf16_task_xml() {
+        let xml = "<Task><Actions><Exec><Arguments>--work-dir \"C:\\ProgramData\\x\"</Arguments></Exec></Actions></Task>";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded = decode_xml(&bytes);
+        assert!(decoded.contains("--work-dir"));
+
+        let no_bom: Vec<u8> = xml.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert!(decode_xml(&no_bom).contains("--work-dir"));
+    }
+
+    #[test]
+    fn old_task_xml_is_outdated() {
+        let old = "<Task><Actions><Exec><Command>C:\\Users\\x\\apply-hosts.exe</Command>\
+                   <Arguments>pending.json --result result.json</Arguments></Exec></Actions></Task>";
+        assert!(!task_xml_is_ready(old));
+
+        let new = "<Task><Actions><Exec><Command>C:\\Program Files\\opencode-fastip\\apply-hosts.exe</Command>\
+                   <Arguments>pending.json --result result.json --work-dir C:\\ProgramData\\opencode-fastip</Arguments>\
+                   </Exec></Actions><RunLevel>HighestAvailable</RunLevel></Task>";
+        assert!(task_xml_is_ready(new));
     }
 }
