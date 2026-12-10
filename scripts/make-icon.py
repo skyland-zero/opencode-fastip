@@ -51,7 +51,7 @@ PALETTES = {
     ),
 }
 
-# 草帽（上���是一道弧，下沿随岛起伏）
+# 草帽（上沿是一道弧，下沿随岛起伏）
 GRASS_TOP = [(246, 604), (296, 588), (356, 576), (426, 570), (498, 568), (568, 570),
              (638, 576), (700, 586), (772, 602)]
 GRASS_BOT = [(762, 630), (702, 638), (622, 644), (542, 648), (462, 646), (380, 640),
@@ -115,9 +115,9 @@ def render(pal) -> Image.Image:
     d.line([(px(x), px(y)) for x, y in GRASS_TOP],
            fill=pal["grass_hi"], width=px(5), joint="curve")
 
-    k, cx, cy = 1.10, 512, 730
+    k, cx, cy, dy = 1.10, 512, 730, -80  # 放大并略微上移，构图居中
     isl = isl.transform((W, W), Image.AFFINE,
-                        (k, 0, cx * (1 - k), 0, k, cy * (1 - k)), resample=Image.BICUBIC)
+                        (k, 0, cx * (1 - k), 0, k, cy * (1 - k) + dy), resample=Image.BICUBIC)
     canvas.alpha_composite(isl)
 
     # 圆角裁切
