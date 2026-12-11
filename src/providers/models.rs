@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::gateway::catalog::{Catalog, ModelEntry};
-use crate::gateway::config::GatewayConfig;
+use crate::gateway::config::{GatewayConfig, GroupConfig};
 use crate::gateway::group;
 
 /// 一条模型的来源。
@@ -69,39 +69,78 @@ pub fn short_tokens(n: u64) -> String {
     }
 }
 
+/// 接入页的一个可选项：模型本身 + 网关是否已对它启用。
+///
+/// 目录里的模型不一定都能直接请求：只有 `enabled_models` 里的直连模型与
+/// `groups[].enabled` 的组才在下游可见。接入页把两者都列出来，勾选时
+/// 顺便把未启用的条目加进网关，避免客户端写进一个会 404 的模型。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelOption {
+    pub model: GatewayModel,
+    pub enabled: bool,
+}
+
+impl ModelOption {
+    pub fn id(&self) -> &str {
+        &self.model.id
+    }
+}
+
+/// 路由组 → 一条聚合模型（上下文/输出取最小、价格取最大、模态取交集）。
+fn group_model(g: &GroupConfig, catalog: &Catalog) -> GatewayModel {
+    let members = group::resolve(g, catalog);
+    let entries: Vec<&ModelEntry> = members.iter().filter_map(|m| catalog.get(m)).collect();
+    GatewayModel {
+        id: format!("group/{}", g.id),
+        name: g.name.clone(),
+        context: entries
+            .iter()
+            .filter(|e| e.context > 0)
+            .map(|e| e.context)
+            .min()
+            .unwrap_or(0),
+        max_output: entries
+            .iter()
+            .filter(|e| e.max_output > 0)
+            .map(|e| e.max_output)
+            .min()
+            .unwrap_or(0),
+        input: intersect(entries.iter().map(|e| e.input_modalities.as_slice())),
+        output: intersect(entries.iter().map(|e| e.output_modalities.as_slice())),
+        input_price: entries.iter().map(|e| e.input_price).fold(0.0, f64::max),
+        output_price: entries.iter().map(|e| e.output_price).fold(0.0, f64::max),
+        cache_read_price: entries
+            .iter()
+            .map(|e| e.cache_read_price)
+            .fold(0.0, f64::max),
+        reasoning: !entries.is_empty() && entries.iter().all(|e| e.reasoning),
+        kind: ModelKind::Group { members },
+    }
+}
+
+/// 上游条目 → 一条直连模型。
+fn upstream_model(e: &ModelEntry) -> GatewayModel {
+    GatewayModel {
+        id: e.id.clone(),
+        name: e.name.clone(),
+        context: e.context,
+        max_output: e.max_output,
+        input: e.input_modalities.clone(),
+        output: e.output_modalities.clone(),
+        input_price: e.input_price,
+        output_price: e.output_price,
+        cache_read_price: e.cache_read_price,
+        reasoning: e.reasoning,
+        kind: ModelKind::Upstream,
+    }
+}
+
 /// 网关当前能提供的模型：先启用的路由组，后启用的直连模型（去重）。
 pub fn gateway_models(cfg: &GatewayConfig, catalog: &Catalog) -> Vec<GatewayModel> {
     let mut out: Vec<GatewayModel> = Vec::new();
 
     for g in cfg.groups.iter().filter(|g| g.enabled) {
-        let members = group::resolve(g, catalog);
-        let entries: Vec<&ModelEntry> = members.iter().filter_map(|m| catalog.get(m)).collect();
-        out.push(GatewayModel {
-            id: format!("group/{}", g.id),
-            name: g.name.clone(),
-            context: entries
-                .iter()
-                .filter(|e| e.context > 0)
-                .map(|e| e.context)
-                .min()
-                .unwrap_or(0),
-            max_output: entries
-                .iter()
-                .filter(|e| e.max_output > 0)
-                .map(|e| e.max_output)
-                .min()
-                .unwrap_or(0),
-            input: intersect(entries.iter().map(|e| e.input_modalities.as_slice())),
-            output: intersect(entries.iter().map(|e| e.output_modalities.as_slice())),
-            input_price: entries.iter().map(|e| e.input_price).fold(0.0, f64::max),
-            output_price: entries.iter().map(|e| e.output_price).fold(0.0, f64::max),
-            cache_read_price: entries
-                .iter()
-                .map(|e| e.cache_read_price)
-                .fold(0.0, f64::max),
-            reasoning: !entries.is_empty() && entries.iter().all(|e| e.reasoning),
-            kind: ModelKind::Group { members },
-        });
+        out.push(group_model(g, catalog));
     }
 
     for e in &catalog.models {
@@ -111,18 +150,33 @@ pub fn gateway_models(cfg: &GatewayConfig, catalog: &Catalog) -> Vec<GatewayMode
         if out.iter().any(|m| m.id == e.id) {
             continue;
         }
-        out.push(GatewayModel {
-            id: e.id.clone(),
-            name: e.name.clone(),
-            context: e.context,
-            max_output: e.max_output,
-            input: e.input_modalities.clone(),
-            output: e.output_modalities.clone(),
-            input_price: e.input_price,
-            output_price: e.output_price,
-            cache_read_price: e.cache_read_price,
-            reasoning: e.reasoning,
-            kind: ModelKind::Upstream,
+        out.push(upstream_model(e));
+    }
+
+    out
+}
+
+/// 接入页展示的全部可选项：先所有路由组（含停用的），后目录里的所有模型。
+///
+/// 与 [`gateway_models`] 的区别：这里不做启用过滤，`enabled` 记录网关
+/// 当前是否启用。勾选未启用的条目时由 UI 负责把它加进网关。
+pub fn model_options(cfg: &GatewayConfig, catalog: &Catalog) -> Vec<ModelOption> {
+    let mut out: Vec<ModelOption> = Vec::new();
+
+    for g in &cfg.groups {
+        out.push(ModelOption {
+            model: group_model(g, catalog),
+            enabled: g.enabled,
+        });
+    }
+
+    for e in &catalog.models {
+        if out.iter().any(|o| o.model.id == e.id) {
+            continue;
+        }
+        out.push(ModelOption {
+            model: upstream_model(e),
+            enabled: cfg.model_enabled(&e.id),
         });
     }
 
@@ -238,6 +292,41 @@ mod tests {
             ..Default::default()
         };
         assert!(gateway_models(&cfg, &catalog()).is_empty());
+    }
+
+    #[test]
+    fn options_list_everything_with_enabled_flags() {
+        let mut g = group("g", &["a"]);
+        g.enabled = false;
+        let cfg = GatewayConfig {
+            groups: vec![g],
+            enabled_models: vec!["b".into()],
+            ..Default::default()
+        };
+        let all = model_options(&cfg, &catalog());
+        let ids: Vec<&str> = all.iter().map(|o| o.id()).collect();
+        assert_eq!(ids, ["group/g", "a", "b"], "停用的组和未启用的模型也要列出");
+        assert!(!all[0].enabled, "组停用");
+        assert!(!all[1].enabled, "直连模型未启用");
+        assert!(all[2].enabled, "直连模型已启用");
+    }
+
+    #[test]
+    fn enabled_options_match_gateway_models() {
+        let cfg = GatewayConfig {
+            groups: vec![group("g", &["a"])],
+            enabled_models: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        let options = model_options(&cfg, &catalog());
+        let from_options: Vec<&str> = options
+            .iter()
+            .filter(|o| o.enabled)
+            .map(|o| o.id())
+            .collect();
+        let gateway = gateway_models(&cfg, &catalog());
+        let from_gateway: Vec<&str> = gateway.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(from_options, from_gateway, "启用集合与网关模型表一致");
     }
 
     #[test]

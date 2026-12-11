@@ -174,7 +174,9 @@ gh release create v0.2.0 `
 - **组**：`members` 可以是模型 id、glob（`*deepseek*`）或免费规则（`free:*`），
   模式每次按当前目录展开，上游新增的模型自动进来。
 - **对下游提供什么**：`groups[].enabled`（默认 true）与 `enabled_models`（直连模型白名单）。
-  `/v1/models` 只列启用的组与模型，未启用的组/模型直接请求返回 404；接入页的模型清单也来自这里。
+  `/v1/models` 只列启用的组与模型，未启用的组/模型直接请求返回 404；接入页会列出目录里的全部模型，勾选未启用项时会自动加进网关。
+- **热更新**：网关运行时保存配置（成员顺序、组开关、路由策略、白名单、代理、上游 base/key/超时）
+  会直接替换内存里的配置，下一个请求即生效；只有 `listen` 与总开关 `enabled` 仍需重启应用。
 - **选路**：`order`、`free`、`free-cheap`、`expiring`、`cheap`、`rotate`、`weight`、`manual` 已实现；
   `smart`/`fast` 暂按 `order`。首选不可用（429/5xx/403）时自动换下一个成员。
 - **协议**：每个模型按 `protocol_priority` 选它支持的第一个协议转发（以目录里的 `api`
@@ -190,7 +192,7 @@ gh release create v0.2.0 `
 - **pi**：`models.json` 的 `providers.<id>`；`settings.json` 的 `defaultProvider` / `defaultModel`，
   `enabledModels` 已非空时把网关模型全部并进去（缺省 = 全部模型，不创建）
 - **opencode**：`opencode.json` 的 `providers.<id>` 与顶层 `model`
-- 模型默认勾选网关启用的全部条目（路由组 + `enabled_models`）；`group/free` 在网关侧动态展开成员，成员变化不用重写客户端
+- 模型清单列出目录全部模型与路由组；默认勾选网关已启用的条目，勾选未启用项会自动开启组或加入 `enabled_models`，取消勾选只从当前客户端移除；`group/free` 在网关侧动态展开成员，成员变化不用重写客户端
 - 撤销按 JSON 指针逆向，只撤自己写的字段；文件被改过时可「跳过冲突」或「整份恢复」
 - 每个目标只保留一份当前接入记录，重复应用仍回到第一次接入前
 - 网关启动时与定时刷新上游目录；免费模型有变化时自动重新展开分组并同步已接入的配置

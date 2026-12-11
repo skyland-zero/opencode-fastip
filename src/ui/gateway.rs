@@ -238,7 +238,7 @@ fn groups_group(st: AppState) -> View {
                 ),
         )
         .child(w::footnote(
-            "拖动成员左侧的 ⠿ 排序；停用保留位置但不再参与选路；也仍可直接编辑 gateway.json",
+            "拖动成员左侧的 ⠿ 排序，松手即写入并热更新到运行中的网关；停用保留位置但不再参与选路；也仍可直接编辑 gateway.json",
         ))
 }
 
@@ -283,7 +283,7 @@ fn models_group(st: AppState) -> View {
                         .px(px(14.0))
                         .py(px(8.0))
                         .child(w::footnote(
-                            "启用的组与模型才会出现在下游（/v1/models 与接入页）；未启用的直接请求返回 404",
+                            "启用的组与模型才会出现在下游（/v1/models）；接入页会列出目录全部模型，勾选未启用项时自动加进这里；未启用的直接请求返回 404",
                         )),
                 ),
         )

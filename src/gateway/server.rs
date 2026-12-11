@@ -72,7 +72,8 @@ const RECENT_MAX: usize = 64;
 pub struct GatewayState {
     pub config: RwLock<GatewayConfig>,
     pub catalog: RwLock<Catalog>,
-    pub upstream: Upstream,
+    /// 上游客户端；代理/地址/key/超时变了会整体换掉（见 [`Self::update_config`]）。
+    pub upstream: RwLock<Upstream>,
     /// 每个组的轮换计数（rotate / weight）。
     rounds: Mutex<BTreeMap<String, u64>>,
     /// 会话粘性：session id → 上次服务的成员。
@@ -155,6 +156,50 @@ impl GatewayState {
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
     }
+
+    /// 热更新运行中的配置：组、成员顺序、路由、白名单、代理与上游客户端立即生效。
+    ///
+    /// `listen` 和总开关 `enabled` 只在启动时使用，改动以提示形式返回，运行时保持原值，
+    /// 直到重启应用。返回的 `Ok` 是这些提示（也可能包含被修正的字段）。
+    pub fn update_config(&self, mut cfg: GatewayConfig) -> Result<Vec<String>, String> {
+        let fixed = cfg.sanitize();
+        let old = self.config.read().unwrap().clone();
+        let mut notes = Vec::new();
+        if !fixed.is_empty() {
+            notes.push(format!("已修正网关字段: {}", fixed.join(", ")));
+        }
+        if cfg.listen != old.listen {
+            notes.push(format!("监听地址改为 {}，需重启应用生效", cfg.listen));
+            cfg.listen = old.listen.clone();
+        }
+        if cfg.enabled != old.enabled {
+            notes.push(format!(
+                "网关{}，需重启应用生效",
+                if cfg.enabled { "启用" } else { "停用" }
+            ));
+            cfg.enabled = old.enabled;
+        }
+
+        // base / key / 代理 URL / 超时是上游 client 的构建参数，变了就重建。
+        let rebuild = cfg.upstream_base != old.upstream_base
+            || cfg.upstream_key != old.upstream_key
+            || cfg.proxy.url != old.proxy.url
+            || cfg.request_timeout_seconds != old.request_timeout_seconds;
+        if rebuild {
+            let proxy = cfg.proxy.available().then(|| cfg.proxy.url.clone());
+            let upstream = Upstream::new(
+                &cfg.upstream_base,
+                &cfg.upstream_key,
+                proxy.as_deref(),
+                Duration::from_secs(cfg.request_timeout_seconds),
+            )
+            .map_err(|e| format!("重建上游客户端失败: {e}"))?;
+            *self.upstream.write().unwrap() = upstream;
+        }
+
+        *self.config.write().unwrap() = cfg;
+        Ok(notes)
+    }
 }
 
 /// 建路由。
@@ -188,7 +233,7 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
     let st = Arc::new(GatewayState {
         config: RwLock::new(cfg.clone()),
         catalog: RwLock::new(catalog),
-        upstream,
+        upstream: RwLock::new(upstream),
         rounds: Mutex::new(BTreeMap::new()),
         sessions: Mutex::new(BTreeMap::new()),
         recent: Mutex::new(VecDeque::new()),
@@ -198,20 +243,25 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
     });
     crate::gateway::publish_state(st.clone());
 
-    // 启动时拉一次目录；之后按间隔刷新。
+    // 启动时拉一次目录；之后按间隔刷新（间隔支持热更新，按分钟粒度检查）。
     refresh_catalog(&st).await;
     {
         let st = st.clone();
         tokio::spawn(async move {
-            let mins = st
-                .config
-                .read()
-                .unwrap()
-                .catalog_refresh_minutes
-                .clamp(1, 24 * 60) as u64;
+            let mut waited: u64 = 0;
             loop {
-                tokio::time::sleep(Duration::from_secs(mins * 60)).await;
-                refresh_catalog(&st).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                waited += 60;
+                let mins = st
+                    .config
+                    .read()
+                    .unwrap()
+                    .catalog_refresh_minutes
+                    .clamp(1, 24 * 60) as u64;
+                if waited >= mins * 60 {
+                    waited = 0;
+                    refresh_catalog(&st).await;
+                }
             }
         });
     }
@@ -227,7 +277,8 @@ async fn refresh_catalog(st: &GatewayState) {
         log::info!("没有上游 key，跳过模型目录刷新");
         return;
     }
-    match st.upstream.fetch_catalog().await {
+    let upstream = st.upstream.read().unwrap().clone();
+    match upstream.fetch_catalog().await {
         Ok(cat) => {
             if let Err(e) = cat.save_cached() {
                 log::warn!("目录缓存写入失败: {e}");
@@ -358,6 +409,7 @@ async fn completion(
 
     let cfg = st.config.read().unwrap().clone();
     let cat = st.catalog.read().unwrap().clone();
+    let upstream = st.upstream.read().unwrap().clone();
     let session = session_id(&headers, &v);
     let client = agent::identify(&headers);
     let started = Instant::now();
@@ -472,7 +524,7 @@ async fn completion(
         b["model"] = json!(member);
         let t0 = Instant::now();
 
-        match st.upstream.chat(&b, entry, protocol, proxy, &session).await {
+        match upstream.chat(&b, entry, protocol, proxy, &session).await {
             Ok(resp) => {
                 let status = resp.status();
                 let last_one = i + 1 == members.len();
@@ -848,7 +900,7 @@ mod tests {
         Arc::new(GatewayState {
             config: RwLock::new(cfg),
             catalog: RwLock::new(cat),
-            upstream,
+            upstream: RwLock::new(upstream),
             rounds: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
             recent: Mutex::new(VecDeque::new()),
@@ -950,6 +1002,50 @@ mod tests {
             post_json(st, r#"{"model":"group/free","messages":[]}"#).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body["error"]["message"].as_str().unwrap().contains("停用"));
+    }
+
+    #[tokio::test]
+    async fn config_hot_update_applies_immediately() {
+        let st = state(GatewayConfig::default(), cat());
+        let mut cfg = st.config.read().unwrap().clone();
+        let g = cfg
+            .groups
+            .iter_mut()
+            .find(|g| g.id == "deepseek-flash")
+            .unwrap();
+        g.members = vec!["muse-ember-1.1-free".into(), "deepseek-v4.1-flash".into()];
+        cfg.enabled_models.push("muse-ember-1.1-free".into());
+        assert!(st.update_config(cfg).unwrap().is_empty());
+
+        let (status, body) = get_json(st, "/v1/models", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let data = body["data"].as_array().unwrap();
+        let group = data
+            .iter()
+            .find(|m| m["id"] == "group/deepseek-flash")
+            .unwrap();
+        assert_eq!(
+            group["members"],
+            json!(["muse-ember-1.1-free", "deepseek-v4.1-flash"])
+        );
+        assert!(data.iter().any(|m| m["id"] == "muse-ember-1.1-free"));
+    }
+
+    #[test]
+    fn config_hot_update_keeps_restart_only_fields() {
+        let cfg = GatewayConfig::default();
+        let listen = cfg.listen.clone();
+        let st = state(cfg, cat());
+        let mut next = st.config.read().unwrap().clone();
+        next.listen = "127.0.0.1:9999".into();
+        next.enabled = false;
+
+        let notes = st.update_config(next).unwrap();
+        assert!(notes.iter().any(|n| n.contains("监听地址")));
+        assert!(notes.iter().any(|n| n.contains("停用")));
+        let runtime = st.config.read().unwrap();
+        assert!(runtime.enabled);
+        assert_eq!(runtime.listen, listen);
     }
 
     #[tokio::test]

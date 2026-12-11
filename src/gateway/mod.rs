@@ -66,6 +66,24 @@ pub fn recent_metrics() -> Vec<metrics::UsageRecord> {
         .unwrap_or_default()
 }
 
+/// 把新配置热更新进运行中的网关（组、成员顺序、路由、白名单、代理、上游客户端）。
+///
+/// `Ok` 里是只能重启才生效的提示（`listen`、总开关）；未运行或上游 client
+/// 重建失败时返回错误，运行中的旧配置保持不变。
+pub fn apply_config(cfg: config::GatewayConfig) -> Result<Vec<String>, String> {
+    let st = {
+        let guard = match slot().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.as_ref().cloned()
+    };
+    match st {
+        Some(st) => st.update_config(cfg),
+        None => Err("网关还没有运行状态".to_string()),
+    }
+}
+
 /// 在后台线程里启动网关（应用启动时调用一次；重复调用无副作用）。
 pub fn start_default() {
     let mut cfg = config::GatewayConfig::load_or_create();

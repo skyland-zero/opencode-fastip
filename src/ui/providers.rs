@@ -7,7 +7,7 @@ use nsh_core::prelude::*;
 
 use super::state::AppState;
 use super::widgets as w;
-use crate::providers::{Target, models::GatewayModel};
+use crate::providers::{Target, models::ModelOption};
 
 pub fn page(st: AppState) -> View {
     view()
@@ -193,14 +193,16 @@ fn models_group(st: AppState) -> View {
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(w::section("模型（来自网关）"))
+                .child(w::section("模型（路由组 + 目录）"))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
                         .child(w::footnote(move || {
-                            format!("{} 个", s_count.provider_models.get().len())
+                            let options = s_count.provider_options.get();
+                            let enabled = options.iter().filter(|o| o.enabled).count();
+                            format!("{} 个可选 · {} 个已启用", options.len(), enabled)
                         }))
                         .child(w::ghost_button("刷新").px(px(8.0)).py(px(2.0)).on_press(
                             move || {
@@ -214,9 +216,9 @@ fn models_group(st: AppState) -> View {
             w::panel()
                 .child(
                     scroll().w_full().max_h(px(300.0)).child(view().w_full().child(each(
-                        move || s_list.provider_models.get(),
-                        |m: &GatewayModel| m.id.clone(),
-                        move |item, _| model_row(st.clone(), item.get()),
+                        move || s_list.provider_options.get(),
+                        |o: &ModelOption| o.model.id.clone(),
+                        move |item, _| model_row(st.clone(), item),
                     ))),
                 )
                 .child(
@@ -225,17 +227,17 @@ fn models_group(st: AppState) -> View {
                         .px(px(14.0))
                         .py(px(8.0))
                         .child(w::footnote(
-                            "默认勾选网关启用的路由组与模型；group/* 的成员由网关在请求时展开。目录为空时先让网关跑一次。",
+                            "勾选即启用：组会开启，单模型会加入网关白名单；取消勾选只从当前客户端移除。目录为空时先让网关跑一次。",
                         )),
                 ),
         )
 }
 
-fn model_row(st: AppState, m: GatewayModel) -> View {
+fn model_row(st: AppState, item: ReadSignal<ModelOption>) -> View {
     let border = theme().border;
     let s_check = st.clone();
     let s_press = st;
-    let m_check = m.clone();
+    let m = item.get().model;
     let id = m.id.clone();
     let tag = if m.is_group() { "组" } else { "模型" };
     view()
@@ -249,11 +251,13 @@ fn model_row(st: AppState, m: GatewayModel) -> View {
         .border_color(border)
         .child(
             w::ghost_button(move || {
-                if s_check
-                    .integration
-                    .get()
-                    .get(s_check.provider_target.get())
-                    .is_checked(&m_check)
+                let option = item.get();
+                if option.enabled
+                    && s_check
+                        .integration
+                        .get()
+                        .get(s_check.provider_target.get())
+                        .is_checked(&option.model)
                 {
                     "☑"
                 } else {
@@ -262,7 +266,7 @@ fn model_row(st: AppState, m: GatewayModel) -> View {
             })
             .px(px(6.0))
             .py(px(0.0))
-            .on_press(move || s_press.toggle_provider_model(&id)),
+            .on_press(move || s_press.toggle_provider_option(&id)),
         )
         .child(w::badge(tag, w::accent()))
         .child(
@@ -272,7 +276,17 @@ fn model_row(st: AppState, m: GatewayModel) -> View {
                 .child(w::mono(m.id.clone(), 11.0))
                 .child(w::footnote(m.name.clone())),
         )
-        .child(w::footnote(m.summary()))
+        .child(w::footnote(move || {
+            let option = item.get();
+            let s = option.model.summary();
+            if option.enabled {
+                s
+            } else if s.is_empty() {
+                "未启用".to_string()
+            } else {
+                format!("未启用 · {s}")
+            }
+        }))
 }
 
 // ------------------------------------------------------------ 选项

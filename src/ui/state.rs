@@ -16,7 +16,9 @@ use crate::hosts::{self, apply::ApplyError, elevate};
 use crate::log::{Action, Level, LogBuffer, LogLine};
 use crate::probe::{self, ApiResult, ProbeConfig, Progress, ProgressStage, Report, Sample};
 use crate::providers::{
-    self, Target, TargetStatus, models::GatewayModel, settings::IntegrationSettings,
+    self, Target, TargetStatus,
+    models::{GatewayModel, ModelOption},
+    settings::IntegrationSettings,
 };
 
 /// 日志上限（环形）。
@@ -347,6 +349,8 @@ pub struct AppState {
     pub provider_target: Signal<Target>,
     /// 网关能提供的模型（组 + 目录）。
     pub provider_models: Signal<Vec<GatewayModel>>,
+    /// 接入页的完整可选清单（所有组 + 目录里的所有模型）。
+    pub provider_options: Signal<Vec<ModelOption>>,
     /// 两个目标的现场状态（按 [`Target::ALL`] 顺序）。
     pub provider_status: Signal<Vec<TargetStatus>>,
     pub logs: Signal<Vec<LogLine>>,
@@ -451,6 +455,7 @@ impl AppState {
             let _ = gateway.save();
         }
         let provider_models = providers::models::gateway_models(&gateway, &catalog);
+        let provider_options = providers::models::model_options(&gateway, &catalog);
         let provider_status = providers::status_all(&gateway);
 
         let s = Self {
@@ -467,6 +472,7 @@ impl AppState {
             integration: signal(IntegrationSettings::load_or_create()),
             provider_target: signal(Target::Pi),
             provider_models: signal(provider_models),
+            provider_options: signal(provider_options),
             provider_status: signal(provider_status),
             logs: signal(Vec::new()),
             log_level: signal(None),
@@ -788,7 +794,7 @@ impl AppState {
 
     // ------------------------------------------------------------ 网关
 
-    /// 保存网关配置；网关没在跑时顺手启动，已在跑则等重启生效。
+    /// 保存网关配置；网关没在跑时顺手启动，已在跑时热更新（监听地址与总开关除外）。
     pub fn save_gateway(&self, mut cfg: GatewayConfig) {
         let fixed = cfg.sanitize();
         if self.expand_free_groups(&mut cfg) {
@@ -810,13 +816,25 @@ impl AppState {
             );
         }
         let running = crate::gateway::started();
-        self.gateway.set(cfg);
+        self.gateway.set(cfg.clone());
         self.refresh_provider_models();
         self.refresh_provider_status();
         self.sync_route_events();
         self.log(Level::Info, Action::Config, "网关配置已保存");
         if running {
-            self.log(Level::Skip, Action::Config, "网关已在运行，改动重启应用后生效");
+            match crate::gateway::apply_config(cfg) {
+                Ok(notes) => {
+                    self.log(Level::Info, Action::Config, "网关配置已热更新");
+                    for note in notes {
+                        self.log(Level::Skip, Action::Config, note);
+                    }
+                }
+                Err(e) => self.log(
+                    Level::Error,
+                    Action::Config,
+                    format!("网关热更新失败（重启后生效）: {e}"),
+                ),
+            }
             return;
         }
         crate::gateway::start_default();
@@ -859,12 +877,56 @@ impl AppState {
         self.integration.set(cfg);
     }
 
-    pub fn toggle_provider_model(&self, id: &str) {
+    pub fn toggle_provider_option(&self, id: &str) {
         let target = self.provider_target.get();
+        let Some(option) = self
+            .provider_options
+            .get()
+            .into_iter()
+            .find(|o| o.id() == id)
+        else {
+            return;
+        };
+
+        // 网关还没启用：先加进网关（组启用 / 直连模型白名单），
+        // 再把当前客户端勾上，避免往客户端写一个会 404 的模型。
+        if !option.enabled {
+            self.enable_gateway_option(id);
+            let mut cfg = self.integration.get();
+            let s = cfg.get_mut(target);
+            if let Some(list) = &mut s.models
+                && !list.iter().any(|x| x == id)
+            {
+                list.push(id.to_string());
+            }
+            self.save_integration(cfg);
+            return;
+        }
+
         let all = self.provider_models.get();
         let mut cfg = self.integration.get();
         cfg.get_mut(target).toggle(id, &all);
         self.save_integration(cfg);
+    }
+
+    /// 把一个接入页条目加进网关（组 → 启用；直连模型 → 白名单）。
+    fn enable_gateway_option(&self, id: &str) {
+        let mut cfg = self.gateway.get();
+        if let Some(g) = cfg
+            .groups
+            .iter_mut()
+            .find(|g| format!("group/{}", g.id) == id)
+        {
+            if g.enabled {
+                return;
+            }
+            g.enabled = true;
+        } else if !cfg.enabled_models.iter().any(|x| x == id) {
+            cfg.enabled_models.push(id.to_string());
+        } else {
+            return;
+        }
+        self.save_gateway(cfg);
     }
 
     /// 启用/停用一个直连模型（网关对外提供的集合）。
@@ -920,6 +982,8 @@ impl AppState {
         let catalog = crate::gateway::catalog::Catalog::load_cached().unwrap_or_default();
         self.provider_models
             .set(providers::models::gateway_models(&cfg, &catalog));
+        self.provider_options
+            .set(providers::models::model_options(&cfg, &catalog));
     }
 
     pub fn refresh_provider_status(&self) {
