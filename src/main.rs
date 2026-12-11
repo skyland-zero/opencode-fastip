@@ -63,7 +63,7 @@ fn main() -> impl std::process::Termination {
                 login_item: true,
                 #[cfg(target_os = "windows")]
                 icon: app_icon(),
-                size: (440, 620),
+                size: (560, 620),
                 ..Default::default()
             },
         );
@@ -82,7 +82,7 @@ fn main() -> impl std::process::Termination {
             login_item: true,
             #[cfg(target_os = "windows")]
             icon: app_icon(),
-            size: (440, 620),
+            size: (560, 620),
             ..Default::default()
         },
     )

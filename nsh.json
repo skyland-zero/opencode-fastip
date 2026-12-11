@@ -2,6 +2,7 @@
   "name": "opencode-fastip",
   "id": "com.skyland.opencodefastip",
   "version": "0.2.0",
+  "theme": "theme.json",
   "build": 2,
   "rust": ".",
   "root": "App"

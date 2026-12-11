@@ -371,8 +371,6 @@ pub struct AppState {
     pub last_error: Signal<Option<String>>,
     /// 主窗口是否打开（关掉只是隐藏，托盘还在）。
     pub win_open: Signal<bool>,
-    /// 设置页「高级」是否展开。
-    pub advanced_open: Signal<bool>,
     /// 检测中呼吸点的透明度值。
     pub breath: AnimatedValue,
     /// 页面滑入的水平位移（pt），切换后归零。
@@ -385,6 +383,10 @@ pub struct AppState {
     pub prompt: Signal<Option<super::prompt::Prompt>>,
     /// 弹窗输入框的当前文本。
     pub prompt_text: Signal<String>,
+    /// 顶层的轻提示（`toast` 组件）；`None` 时隐藏。
+    pub toast: Signal<Option<String>>,
+    /// 轻提示到期时间（毫秒）。
+    toast_until: Stored<u64>,
     /// 概览路由动画的进度（0..1 循环）。
     pub route_t: AnimatedValue,
     /// 飞行包槽位（固定 3 个，避免重建画布）。
@@ -497,13 +499,14 @@ impl AppState {
             task_ready: signal(elevate::task_status().is_ready()),
             last_error: signal(None),
             win_open: signal(true),
-            advanced_open: signal(false),
             breath: animated_value(1.0),
             page_slide: animated_value(0.0),
             picker_target: signal(None),
             picker_models: signal(Vec::new()),
             prompt: signal(None),
             prompt_text: signal(String::new()),
+            toast: signal(None),
+            toast_until: stored(0),
             route_t: animated_value(0.0),
             route_flights: [
                 animated_value(1.0),
@@ -580,6 +583,13 @@ impl AppState {
     }
 
     // ------------------------------------------------------------ 日志
+
+    /// 显示一条轻提示，约 3 秒后自动消失；新提示会顶掉旧提示。
+    pub fn show_toast(&self, text: impl Into<String>) {
+        self.toast.set(Some(text.into()));
+        self.toast_until
+            .with(|until| *until = crate::log::now_ms() + 3_000);
+    }
 
     pub fn log(&self, level: Level, action: Action, text: impl Into<String>) {
         self.buf.with(|b| b.push(level, action, text));
@@ -976,6 +986,13 @@ impl AppState {
         self.save_gateway(cfg);
     }
 
+    pub fn set_provider_default(&self, id: String) {
+        let target = self.provider_target.get();
+        let mut cfg = self.integration.get();
+        cfg.get_mut(target).default_model = id;
+        self.save_integration(cfg);
+    }
+
     pub fn cycle_provider_default(&self) {
         let target = self.provider_target.get();
         let all = self.provider_models.get();
@@ -1145,7 +1162,8 @@ impl AppState {
         };
         self.log(level, Action::Provider, text.clone());
         self.provider_notice
-            .set(Some(ProviderNotice { ok, text }));
+            .set(Some(ProviderNotice { ok, text: text.clone() }));
+        self.show_toast(text);
         self.refresh_provider_status();
     }
 
@@ -1221,7 +1239,8 @@ impl AppState {
         };
         self.log(level, Action::Provider, text.clone());
         self.provider_notice
-            .set(Some(ProviderNotice { ok, text }));
+            .set(Some(ProviderNotice { ok, text: text.clone() }));
+        self.show_toast(text);
         self.refresh_provider_status();
     }
 
@@ -1557,9 +1576,11 @@ impl AppState {
                     st.phase.set(Phase::Idle);
                     st.consecutive_bad.with(|n| *n = 0);
                     st.consecutive_better.with(|n| *n = 0);
+                    st.show_toast(format!("已应用 {ip}"));
                 }
                 Ok(Err(e)) => {
                     st.log(Level::Error, Action::Apply, format!("{e}"));
+                    st.show_toast(format!("写入失败：{e}"));
                     st.last_error.set(Some(e.to_string()));
                     st.phase.set(Phase::Error(e.to_string()));
                     if matches!(e, ApplyError::TaskMissing | ApplyError::TaskOutdated) {
@@ -1698,6 +1719,10 @@ impl AppState {
 
     /// 每秒调用一次。
     pub fn tick(&self) {
+        if self.toast.get().is_some() && crate::log::now_ms() >= self.toast_until.with(|t| *t)
+        {
+            self.toast.set(None);
+        }
         self.tick_breath();
         // 目录变化同步不受探测暂停影响
         self.sync_catalog_changes();

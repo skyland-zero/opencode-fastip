@@ -5,7 +5,7 @@ use nsh_core::prelude::*;
 
 use super::state::AppState;
 use super::widgets as w;
-use crate::gateway::catalog::{Catalog, ModelEntry};
+use crate::gateway::catalog::Catalog;
 
 /// 选择器的目标：给路由组加成员，或启用直连模型。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +51,6 @@ pub fn model_picker(st: AppState) -> impl IntoElement {
                 let s_close = st.clone();
                 let s_cancel = st.clone();
                 let s_manual = st.clone();
-                let hover = t.muted;
                 view()
                     .absolute()
                     .inset_0()
@@ -92,88 +91,84 @@ pub fn model_picker(st: AppState) -> impl IntoElement {
                                 "来自订阅目录（catalog.json）；没有目录时先让网关跑一次"
                             }))
                             .child(
-                                scroll().w_full().max_h(px(320.0)).child(
-                                    view()
-                                        .w_full()
-                                        .gap(px(1.0))
-                                        .child(each(
-                                            move || s_list.picker_models.get(),
-                                            |m: &ModelEntry| m.id.clone(),
-                                            {
-                                                let st = st.clone();
-                                                move |item: ReadSignal<ModelEntry>, _| {
-                                                    let m = item.get();
-                                                    let s = st.clone();
-                                                    let s_mark = st.clone();
-                                                    let id = m.id.clone();
-                                                    let id_mark = m.id.clone();
-                                                    nsh_base::button()
-                                                        .w_full()
-                                                        .px(px(8.0))
-                                                        .py(px(5.0))
-                                                        .rounded(px(4.0))
-                                                        .hover(move |s| s.bg(hover))
-                                                        .child(
-                                                            view()
-                                                                .w_full()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(px(8.0))
-                                                                .child(
-                                                                    view()
-                                                                        .flex_row()
-                                                                        .items_center()
-                                                                        .gap(px(6.0))
-                                                                        .child(text(move || {
-                                                                            if s_mark.picker_target.get()
-                                                                                != Some(PickerTarget::DirectModel)
-                                                                            {
-                                                                                return String::new();
-                                                                            }
-                                                                            if s_mark
-                                                                                .gateway
-                                                                                .get()
-                                                                                .enabled_models
-                                                                                .iter()
-                                                                                .any(|x| x == &id_mark)
-                                                                            {
-                                                                                "☑".to_string()
-                                                                            } else {
-                                                                                "☐".to_string()
-                                                                            }
-                                                                        }).text_size(px(12.0)))
-                                                                        .child(w::mono(m.id.clone(), 12.0)),
-                                                                )
-                                                                .child(w::footnote(m.name.clone())),
-                                                        )
-                                                        .on_press(move || {
-                                                            match s.picker_target.get() {
-                                                                Some(PickerTarget::Group(_)) => {
-                                                                    add_member_to(&s, &id);
-                                                                    s.picker_target.set(None);
-                                                                }
-                                                                Some(PickerTarget::DirectModel) => {
-                                                                    s.toggle_gateway_model(&id);
-                                                                }
-                                                                None => {}
-                                                            }
-                                                        })
-                                                }
-                                            },
-                                        ))
-                                        .child({
-                                            let s = st.clone();
-                                            w::footnote(move || {
-                                                if s.picker_models.get().is_empty() {
-                                                    "目录为空：先填好上游 key 并让网关跑一次"
-                                                        .to_string()
-                                                } else {
-                                                    String::new()
-                                                }
-                                            })
-                                        }),
-                                ),
+                                nsh_base::command()
+                                    .items({
+                                        let s = s_list.clone();
+                                        move || {
+                                            let direct = s.picker_target.get()
+                                                == Some(PickerTarget::DirectModel);
+                                            s.picker_models
+                                                .get()
+                                                .into_iter()
+                                                .map(|m| {
+                                                    let checked = direct
+                                                        && s.gateway
+                                                            .get()
+                                                            .enabled_models
+                                                            .iter()
+                                                            .any(|x| x == &m.id);
+                                                    nsh_base::CommandItem::new(
+                                                        m.id.clone(),
+                                                        m.id,
+                                                    )
+                                                    .keywords([m.name])
+                                                    .checked(checked)
+                                                })
+                                                .collect::<Vec<_>>()
+                                        }
+                                    })
+                                    .auto_focus(true)
+                                    .placeholder("搜索模型…")
+                                    .accessibility_label("模型")
+                                    .list_style(|s| s.max_h(px(320.0)))
+                                    .item_class("rounded px-2 py-1 hover:bg-muted focus:bg-muted")
+                                    .render_item(|e: &nsh_base::CommandEntry| {
+                                        view()
+                                            .w_full()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .child(w::mono(e.label.clone(), 12.0))
+                                                    .child(w::footnote(
+                                                        e.keywords
+                                                            .first()
+                                                            .cloned()
+                                                            .unwrap_or_default(),
+                                                    )),
+                                            )
+                                            .child(
+                                                text(if e.checked { "✓" } else { "" })
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme().primary),
+                                            )
+                                    })
+                                    .empty(w::footnote(
+                                        "目录为空：先填好上游 key 并让网关跑一次",
+                                    ))
+                                    .on_select({
+                                        let s = st.clone();
+                                        move |id: &SharedString| match s.picker_target.get() {
+                                            Some(PickerTarget::Group(_)) => {
+                                                add_member_to(&s, id.as_str());
+                                                s.picker_target.set(None);
+                                            }
+                                            Some(PickerTarget::DirectModel) => {
+                                                s.toggle_gateway_model(id.as_str());
+                                            }
+                                            None => {}
+                                        }
+                                    })
+                                    .on_cancel({
+                                        let s = st.clone();
+                                        move || s.picker_target.set(None)
+                                    }),
                             )
                             .child(
                                 view()

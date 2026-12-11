@@ -29,6 +29,9 @@ const MARK_SVG: &str = include_str!("../../assets/tray.svg");
 /// 标题栏用的彩色宝石（与应用图标同一颗）。
 const GEM_SVG: &str = include_str!("../../assets/mark.svg");
 
+/// 标题栏显示的网关名（品牌名，天空之城）。
+const GATEWAY_NAME: &str = "Laputa";
+
 /// 根组件：托盘、每秒心跳、主窗口。
 ///
 /// NSH 的桌面窗口模型里，根组件渲染在一个**隐藏的 host** 里；
@@ -154,7 +157,6 @@ fn root(st: AppState) -> View {
         .flex_col()
         .bg(t.background)
         .child(title_bar(st.clone()))
-        .child(tab_bar(st.clone()))
         .child(
             view()
                 .w_full()
@@ -166,8 +168,44 @@ fn root(st: AppState) -> View {
                 .child(page_body(st.clone(), Tab::Logs, logs::page))
                 .child(page_body(st.clone(), Tab::Settings, settings::page)),
         )
-        .child(status::footer(st.clone()))
-        .child(prompt::prompt_modal(st))
+        .child(prompt::prompt_modal(st.clone()))
+        .child(toast_host(st))
+}
+
+/// 顶层的轻提示：用 `nsh/base` 的 `Toast` 做语义和滑动关闭，位置/样式由应用给。
+fn toast_host(st: AppState) -> impl IntoElement {
+    let s = st.clone();
+    when(
+        move || s.toast.get().is_some(),
+        {
+            let st = st.clone();
+            move || {
+                let s_text = st.clone();
+                let s_close = st.clone();
+                nsh_base::toast()
+                    .transition_status(nsh_base::ToastTransitionStatus::Present)
+                    .accessibility_label(move || {
+                        s_text.toast.get().map(SharedString::from)
+                    })
+                    .on_dismiss_request(move || s_close.toast.set(None))
+                    .absolute()
+                    .bottom(px(20.0))
+                    .left(px(16.0))
+                    .right(px(16.0))
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(widgets::modal_bg())
+                    .border_1()
+                    .border_color(theme().border)
+                    .shadow_lg()
+                    .child(
+                        text(move || s_text.toast.get().unwrap_or_default())
+                            .text_size(px(12.0))
+                            .text_color(theme().foreground),
+                    )
+            }
+        },
+    )
 }
 
 /// 当前页：切页时从切换方向的一侧滑入（绘制位移，不影响布局）。
@@ -189,11 +227,9 @@ fn page_body(st: AppState, tab: Tab, body: fn(AppState) -> View) -> impl IntoEle
 
 /// 自绘标题栏（系统标题栏已在窗口属性里隐藏）。
 ///
-/// `TitleBar` 自己处理拖动与系统按钮占位，这里只管标识和运行状态点。
+/// `TitleBar` 自己处理拖动与系统按钮占位；左侧只留应用图标，导航 tab 并入同一行。
 fn title_bar(st: AppState) -> impl IntoElement {
     let t = theme();
-    let s = st.clone();
-    let breath = st.breath;
     nsh_base::title_bar()
         .h(px(36.0))
         .px(px(12.0))
@@ -205,67 +241,52 @@ fn title_bar(st: AppState) -> impl IntoElement {
                 .h(px(16.0)),
         )
         .child(
-            view()
-                .w(px(8.0))
-                .h(px(8.0))
-                .rounded_full()
-                .bind_opacity(&breath)
-                .bg(move || status::phase_color(&s.phase.get())),
+            text(GATEWAY_NAME)
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.foreground),
         )
-        .child(
-            text("opencode-fastip")
-                .text_size(px(12.0))
-                .text_color(t.muted_foreground),
-        )
+        .child(tab_strip(st))
 }
 
-/// 顶部导航（Fluent 2 NavigationView 的 top 摆放：项高 40、指示条 2px）。
-///
-/// 位置固定在标题栏下方，不因 Fluent 化而改结构（见 DECISIONS 里的导航约束）。
-fn tab_bar(st: AppState) -> View {
+/// 顶部导航（Fluent 2 NavigationView 的 top 摆放：指示条 2px）。
+fn tab_strip(st: AppState) -> impl IntoElement {
     let t = theme();
     let (primary, fg, muted_fg, hover_bg) =
         (t.primary, t.foreground, t.muted_foreground, t.muted);
-    view()
-        .w_full()
-        .px(px(16.0))
-        .border_b_1()
-        .border_color(t.border)
-        .child(
-            nsh_base::tabs()
+    nsh_base::tabs()
+        .flex_row()
+        .flex_1()
+        .gap(px(4.0))
+        .indicator_style(move |s| {
+            s.bottom(px(0.0))
+                .h(px(2.0))
+                .mx(px(12.0))
+                .rounded_full()
+                .bg(primary)
+        })
+        .children(Tab::ALL.map(|tab| {
+            let s = st.clone();
+            let selected = {
+                let s2 = st.clone();
+                move || s2.tab.get() == tab
+            };
+            let label_color = {
+                let selected = selected.clone();
+                move || if selected() { fg } else { muted_fg }
+            };
+            nsh_base::tab()
+                .h(px(32.0))
+                .px(px(12.0))
                 .flex_row()
-                .w_full()
-                .gap(px(4.0))
-                .indicator_style(move |s| {
-                    s.bottom(px(0.0))
-                        .h(px(2.0))
-                        .mx(px(12.0))
-                        .rounded_full()
-                        .bg(primary)
-                })
-                .children(Tab::ALL.map(|tab| {
-                    let s = st.clone();
-                    let selected = {
-                        let s2 = st.clone();
-                        move || s2.tab.get() == tab
-                    };
-                    let label_color = {
-                        let selected = selected.clone();
-                        move || if selected() { fg } else { muted_fg }
-                    };
-                    nsh_base::tab()
-                        .h(px(32.0))
-                        .px(px(12.0))
-                        .flex_row()
-                        .items_center()
-                        .rounded(widgets::control_radius())
-                        .hover(move |s| s.bg(hover_bg))
-                        .focus_visible(widgets::focus_visible_ring)
-                        .selected(selected)
-                        .on_press(move |_: &()| s.switch_tab(tab))
-                        .child(text(tab.label()).text_size(px(13.0)).text_color(label_color))
-                })),
-        )
+                .items_center()
+                .rounded(widgets::control_radius())
+                .hover(move |s| s.bg(hover_bg))
+                .focus_visible(widgets::focus_visible_ring)
+                .selected(selected)
+                .on_press(move |_: &()| s.switch_tab(tab))
+                .child(text(tab.label()).text_size(px(13.0)).text_color(label_color))
+        }))
 }
 
 /// 调试用最小根组件（`OF_MINIMAL=1`），用于隔离窗口问题。

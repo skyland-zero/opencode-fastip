@@ -2,14 +2,20 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
+use nsh_base::plot::{
+    bar, grid, line, plot, plot_axis, AppearKey, AxisPlacement, BandScale, BarCornerRadii, Curve,
+    LinearScale, PlotMotion, Scale, TickFormat, ValueScale,
+};
 use nsh_base::theme;
+use nsh_core::animation::Easing;
 use nsh_core::canvas::{CanvasGradient, LineCap};
-use nsh_core::element::CanvasArg;
+use nsh_core::element::{CanvasArg, RowAccessor, Rows, Timing};
 use nsh_core::prelude::*;
 use nsh_core::{Color, SvgPaint};
 
-use super::state::AppState;
+use super::state::{fmt_mmss, AppState, Phase};
 use super::widgets as w;
 use crate::log::LogLine;
 
@@ -20,13 +26,473 @@ pub fn page(st: AppState) -> View {
                 .w_full()
                 .p(px(16.0))
                 .gap(px(12.0))
-                .child(routing_card(st.clone()))
-                .child(super::status::current_card(st.clone()))
-                .child(usage_card(st.clone()))
+                .child(kpi_strip(st.clone()))
+                .child(route_flow_card(st.clone()))
                 .child(metrics_card(st.clone()))
+                .child(routes_panel(st.clone()))
+                .child(usage_card(st.clone()))
+                .child(compact_current_card(st.clone()))
                 .child(recent_logs(st)),
         ),
     )
+}
+
+// ------------------------------------------------------------ 顶部指标条
+
+/// Argus 风格的顶部一排小卡：彩色圆点 + 大数值 + 次要信息 + 迷你曲线。
+fn kpi_strip(st: AppState) -> View {
+    let s_quota = st.clone();
+    let s_token = st.clone();
+    let s_ip = st.clone();
+    let s_tps = st.clone();
+    view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(kpi_card_inner(
+            "月额度",
+            theme().chart_2,
+            18.0,
+            {
+                let s = s_quota.clone();
+                move || {
+                    s.gateway_usage
+                        .get()
+                        .map(|u| format!("{}%", u.monthly.percent))
+                        .unwrap_or_else(|| "—".to_string())
+                }
+            },
+            {
+                let s = s_quota.clone();
+                move || {
+                    s.gateway_usage
+                        .get()
+                        .map(|u| format!("重置 {}", fmt_reset_at(&u.monthly.resets_at)))
+                        .unwrap_or_default()
+                }
+            },
+            {
+                let s = s_quota.clone();
+                move || {
+                    s.gateway_usage
+                        .get()
+                        .map(|u| vec![u.monthly.percent as f32])
+                        .unwrap_or_default()
+                }
+            },
+            None::<View>,
+            Some({
+                let s = s_quota.clone();
+                move || s.refresh_gateway_usage(true)
+            }),
+        ))
+        .child(kpi_card(
+            "Token",
+            theme().chart_3,
+            18.0,
+            {
+                let s = s_token.clone();
+                move || {
+                    let (_w, recs) = metrics_filtered(&s);
+                    let refs: Vec<_> = recs.iter().collect();
+                    fmt_tokens(crate::gateway::metrics::summarize(&refs).total_tokens)
+                }
+            },
+            {
+                let s = s_token.clone();
+                move || {
+                    let (_w, recs) = metrics_filtered(&s);
+                    let refs: Vec<_> = recs.iter().collect();
+                    let sum = crate::gateway::metrics::summarize(&refs);
+                    format!(
+                        "入 {} / 出 {}",
+                        fmt_tokens(sum.prompt_tokens),
+                        fmt_tokens(sum.completion_tokens)
+                    )
+                }
+            },
+            {
+                let s = s_token.clone();
+                move || {
+                    let (window, recs) = metrics_filtered(&s);
+                    let refs: Vec<_> = recs.iter().collect();
+                    crate::gateway::metrics::bucket_records(
+                        &refs,
+                        window,
+                        crate::log::now_ms(),
+                    )
+                    .iter()
+                    .map(|b| b.total_tokens as f32)
+                    .collect()
+                }
+            },
+        ))
+        .child(kpi_card_inner(
+            "出口 IP",
+            theme().chart_4,
+            18.0,
+            {
+                let s = s_ip.clone();
+                move || {
+                    s.current
+                        .get()
+                        .map(|c| c.ip)
+                        .unwrap_or_else(|| "—".to_string())
+                }
+            },
+            {
+                let s = s_ip.clone();
+                move || {
+                    s.current
+                        .get()
+                        .map(|c| format!("{} · {}", c.colo_label(), c.tls_label()))
+                        .unwrap_or_else(|| "未优选".to_string())
+                }
+            },
+            move || Vec::new(),
+            Some(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child({
+                        let s = s_ip.clone();
+                        text(move || {
+                            let left = s.countdown.get();
+                            match s.phase.get() {
+                                Phase::Paused => format!("已暂停 · 剩余 {}", fmt_mmss(left)),
+                                Phase::Probing | Phase::Applying => "进行中…".to_string(),
+                                _ => format!("下次检测 {}", fmt_mmss(left)),
+                            }
+                        })
+                        .text_size(px(10.0))
+                        .text_color(theme().muted_foreground)
+                    })
+                    .child({
+                        let s = s_ip.clone();
+                        text(move || {
+                            if s.task_ready.get() { "提权 ✓" } else { "提权 ⚠" }
+                        })
+                        .text_size(px(10.0))
+                        .text_color({
+                            let s = s_ip.clone();
+                            move || {
+                                if s.task_ready.get() {
+                                    theme().muted_foreground
+                                } else {
+                                    w::warning()
+                                }
+                            }
+                        })
+                    }),
+            ),
+            None::<fn()>,
+        ))
+        .child(kpi_card(
+            "TPS",
+            theme().chart_5,
+            18.0,
+            {
+                let s = s_tps.clone();
+                move || {
+                    let (_w, recs) = metrics_filtered(&s);
+                    let refs: Vec<_> = recs.iter().collect();
+                    crate::gateway::metrics::summarize(&refs)
+                        .avg_tps
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "—".to_string())
+                }
+            },
+            {
+                let s = s_tps.clone();
+                move || {
+                    let (_w, recs) = metrics_filtered(&s);
+                    let refs: Vec<_> = recs.iter().collect();
+                    crate::gateway::metrics::summarize(&refs)
+                        .avg_ttft_ms
+                        .map(|v| format!("TTFT {v}ms"))
+                        .unwrap_or_else(|| "暂无样本".to_string())
+                }
+            },
+            {
+                let s = s_tps.clone();
+                move || {
+                    let (window, recs) = metrics_filtered(&s);
+                    let refs: Vec<_> = recs.iter().collect();
+                    crate::gateway::metrics::bucket_records(&refs, window, crate::log::now_ms())
+                        .iter()
+                        .filter_map(|b| b.avg_tps())
+                        .map(|v| v as f32)
+                        .collect()
+                }
+            },
+        ))
+}
+
+fn kpi_card(
+    title: &'static str,
+    color: AdaptiveColor,
+    value_size: f32,
+    value: impl Fn() -> String + Clone + 'static,
+    note: impl Fn() -> String + Clone + 'static,
+    spark: impl Fn() -> Vec<f32> + Clone + 'static,
+) -> View {
+    kpi_card_inner(
+        title,
+        color,
+        value_size,
+        value,
+        note,
+        spark,
+        None::<View>,
+        None::<fn()>,
+    )
+}
+
+/// 比普通 KPI 卡多两样可选内容：标题右侧的动作按钮，以及第二行小字。
+fn kpi_card_inner<A: Fn() + 'static>(
+    title: &'static str,
+    color: AdaptiveColor,
+    value_size: f32,
+    value: impl Fn() -> String + Clone + 'static,
+    note: impl Fn() -> String + Clone + 'static,
+    spark: impl Fn() -> Vec<f32> + Clone + 'static,
+    footer: Option<View>,
+    action: Option<A>,
+) -> View {
+    let s_spark = spark.clone();
+    let spark_size = signal((0.0f32, 0.0f32));
+    let s_size = spark_size.clone();
+    let s_size2 = spark_size.clone();
+    let mut head = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(view().w(px(6.0)).h(px(6.0)).rounded_full().bg(color))
+                .child(
+                    text(title)
+                        .text_size(px(11.0))
+                        .text_color(theme().muted_foreground),
+                ),
+        );
+    if let Some(on_press) = action {
+        head = head.child(
+            w::subtle_button("⟳")
+                .h(px(20.0))
+                .px(px(4.0))
+                .text_size(px(13.0))
+                .on_press(on_press),
+        );
+    }
+    let card = w::panel()
+        .w(px(180.0))
+        .px(px(12.0))
+        .py(px(10.0))
+        .gap(px(4.0))
+        .flex_1()
+        .child(head)
+        .child(
+            text(value)
+                .text_size(px(value_size))
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate(),
+        )
+        .child(w::footnote(note).truncate());
+    let mut foot = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0));
+    if let Some(footer) = footer {
+        foot = foot.child(footer);
+    }
+    foot = foot.child(
+        canvas(move || {
+            let (w, h) = s_size.get();
+            draw_spark(&s_spark(), color, w, h)
+        })
+        .flex_1()
+        .h(px(18.0))
+        .on_layout(move |b: &Bounds<Points>| {
+            s_size2.set((b.size.width.0, b.size.height.0));
+        }),
+    );
+    card.child(foot)
+}
+
+/// 迷你趋势：多点画折线 + 淡填充；单点（额度百分比）画成进度条。
+fn draw_spark(values: &[f32], color: AdaptiveColor, w: f32, h: f32) -> Painter {
+    let mut p = Painter::new();
+    if w <= 0.0 || h <= 0.0 {
+        return p;
+    }
+    if values.len() == 1 {
+        let pct = values[0].clamp(0.0, 100.0) / 100.0;
+        let bar_h = 6.0f32;
+        let bar_y = (h - bar_h) / 2.0;
+        p = p
+            .fill_style(resolve(theme().secondary))
+            .begin_path()
+            .round_rect(
+                bounds(point(px(0.0), px(bar_y)), size(px(w), px(bar_h))),
+                px(bar_h / 2.0),
+            )
+            .fill();
+        let filled = w * pct;
+        if filled <= 0.0 {
+            return p;
+        }
+        return p
+            .fill_style(resolve(color))
+            .begin_path()
+            .round_rect(
+                bounds(point(px(0.0), px(bar_y)), size(px(filled), px(bar_h))),
+                px(bar_h / 2.0),
+            )
+            .fill();
+    }
+    if values.len() < 2 {
+        return p;
+    }
+    let max = values.iter().copied().fold(0.0f32, f32::max);
+    let min = values.iter().copied().fold(max, f32::min);
+    let span = (max - min).max(1.0);
+    let x = |i: usize| (i as f32 / (values.len() - 1) as f32) * w;
+    let y = |v: f32| h - 2.0 - ((v - min) / span) * (h - 4.0);
+    p = p
+        .fill_style(resolve(color))
+        .global_alpha(0.14)
+        .begin_path()
+        .move_to(0.0, h);
+    for (i, v) in values.iter().enumerate() {
+        p = p.line_to(x(i), y(*v));
+    }
+    p = p
+        .line_to(w, h)
+        .close_path()
+        .fill()
+        .global_alpha(1.0)
+        .stroke_style(resolve(color))
+        .line_width(1.5)
+        .begin_path();
+    for (i, v) in values.iter().enumerate() {
+        if i == 0 {
+            p = p.move_to(x(i), y(*v));
+        } else {
+            p = p.line_to(x(i), y(*v));
+        }
+    }
+    p.stroke()
+}
+
+// ------------------------------------------------------------ 左栏：最近路由
+
+fn routes_panel(st: AppState) -> View {
+    let s = st.clone();
+    let count = {
+        let s = s.clone();
+        move || s.route_events.get().len()
+    };
+    w::card()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .child(w::section("最近路由"))
+                .child(w::footnote(move || format!("{} 次", count()))),
+        )
+        .child(recent_routes(s.clone()))
+        .child(w::divider())
+        .child(agents_row(s))
+}
+
+// ------------------------------------------------------------ 出口与代理
+
+fn compact_current_card(st: AppState) -> View {
+    let s1 = st.clone();
+    let s2 = st.clone();
+    let s3 = st.clone();
+    let t = theme();
+    w::card()
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .child(w::section("出口与代理"))
+                .child(w::footnote(move || {
+                    let n = s1.candidates.get().len();
+                    match s1.proxy.get() {
+                        Some(p) => format!("候选 {n} · 出口 {p}"),
+                        None => format!("候选 {n}"),
+                    }
+                })),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    w::mono(
+                        move || {
+                            s2.current
+                                .get()
+                                .map(|c| c.ip)
+                                .unwrap_or_else(|| "—".to_string())
+                        },
+                        16.0,
+                    ),
+                )
+                .child(
+                    text(move || {
+                        s2.current
+                            .get()
+                            .map(|c| c.colo_label())
+                            .unwrap_or_default()
+                    })
+                    .text_size(px(13.0))
+                    .text_color(t.muted_foreground),
+                )
+                .child(
+                    text(move || {
+                        s2.current
+                            .get()
+                            .map(|c| c.tls_label())
+                            .unwrap_or_default()
+                    })
+                    .text_size(px(12.0))
+                    .text_color(t.muted_foreground),
+                ),
+        )
+        .child(w::footnote(move || s2.config.get().hosts_entries.join(" · ")))
+        .child(when(
+            move || s3.proxy.get().is_some(),
+            {
+                let s = s3.clone();
+                move || {
+                    w::footnote(move || {
+                        format!(
+                            "⚠ 检测到代理/VPN（出口 {}），hosts 优选基本无效",
+                            s.proxy.get().unwrap_or_default()
+                        )
+                    })
+                    .text_color(w::warning())
+                }
+            },
+        ))
 }
 
 // ------------------------------------------------------------ 路由动画
@@ -138,7 +604,7 @@ fn legs(w: f32, h: f32) -> [Leg; 2] {
     [leg_a(w, h, 0.0), leg_b(w, h)]
 }
 
-fn routing_card(st: AppState) -> View {
+fn route_flow_card(st: AppState) -> View {
     let t = theme();
     let (primary, border, fg, muted, danger) = (
         t.primary,
@@ -217,8 +683,7 @@ fn routing_card(st: AppState) -> View {
                 ),
         )
         .child(routing_canvas(st.clone(), color))
-        .child(members_row(st.clone()))
-        .child(agents_row(st.clone()))
+        .child(members_row(st))
         .child(
             w::footnote(move || latest_line(&s_last).unwrap_or_else(status))
                 .text_color(move || {
@@ -228,7 +693,6 @@ fn routing_card(st: AppState) -> View {
                     }
                 }),
         )
-        .child(recent_routes(st))
 }
 
 fn latest_event(st: &AppState) -> Option<crate::gateway::server::RouteEvent> {
@@ -516,7 +980,7 @@ fn recent_routes(st: AppState) -> View {
         move || {
             let mut v = s.route_events.get();
             v.reverse();
-            v.truncate(4);
+            v.truncate(10);
             v
         },
         |e: &crate::gateway::server::RouteEvent| format!("{}-{}", e.seq, e.ts_ms),
@@ -851,11 +1315,57 @@ fn ring(
 
 // ------------------------------------------------------------ 模型用量 / TPS
 
+/// 把时间桶转成官方 plot 的数值列；列名即 accessor。
+fn metrics_rows(buckets: &[crate::gateway::metrics::Bucket]) -> Rows {
+    Rows::from_columns(
+        buckets.len(),
+        [
+            (
+                "prompt".into(),
+                buckets.iter().map(|b| b.prompt_tokens as f64).collect(),
+            ),
+            (
+                "completion".into(),
+                buckets.iter().map(|b| b.completion_tokens as f64).collect(),
+            ),
+            (
+                "tps".into(),
+                buckets
+                    .iter()
+                    .map(|b| b.avg_tps().unwrap_or(f64::NAN))
+                    .collect(),
+            ),
+        ],
+    )
+}
+
+/// band x 轴：每根柱一个时间标签。
+fn metrics_band(buckets: &[crate::gateway::metrics::Bucket]) -> BandScale {
+    let mut band = BandScale::default();
+    band.padding_inner = Percentage(0.2);
+    band.domain = Some(Arc::from(
+        buckets
+            .iter()
+            .map(|b| SharedString::from(b.label.clone()))
+            .collect::<Vec<_>>(),
+    ));
+    band
+}
+
+fn metrics_buckets(st: &AppState) -> Vec<crate::gateway::metrics::Bucket> {
+    let (window, recs) = metrics_filtered(st);
+    let refs: Vec<_> = recs.iter().collect();
+    crate::gateway::metrics::bucket_records(&refs, window, crate::log::now_ms())
+}
+
 fn metrics_card(st: AppState) -> View {
     let s_sum = st.clone();
-    let s_chart = st.clone();
-    let s_chart2 = st.clone();
+    let s_data = st.clone();
+    let s_x = st.clone();
+    let s_gen = st.clone();
+    let s_ticks = st.clone();
     let s_table = st.clone();
+    let t = theme();
     w::card()
         .child(
             view()
@@ -863,38 +1373,140 @@ fn metrics_card(st: AppState) -> View {
                 .flex_row()
                 .justify_between()
                 .items_center()
-                .child(w::section("模型用量 / TPS"))
+                .gap(px(8.0))
+                .child(w::section("用量趋势"))
                 .child(metrics_window_switch(st.clone())),
         )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.0))
+                .child(legend_dot("输入 token", t.primary))
+                .child(legend_dot("输出 token", t.chart_2))
+                .child(legend_dot("TPS", t.chart_1)),
+        )
         .child(w::footnote(move || metrics_summary_line(&s_sum)))
-        .child(metrics_token_chart(s_chart))
-        .child(metrics_tps_chart(s_chart2))
+        .child(
+            view().w_full().child(
+                plot()
+                    .data(move || metrics_rows(&metrics_buckets(&s_data)))
+                    .x_scale(move || Scale::Band(metrics_band(&metrics_buckets(&s_x))))
+                    .y2_scale(LinearScale::default())
+                    .motion(PlotMotion {
+                        appear: Some(Timing::new(400.0, Easing::EaseOut)),
+                        update: Some(Timing::new(300.0, Easing::EaseInOut)),
+                        enter: Some(Timing::new(120.0, Easing::EaseOut)),
+                        exit: Some(Timing::new(100.0, Easing::EaseIn)),
+                        ..PlotMotion::default()
+                    })
+                    .appear_generation(move || {
+                        AppearKey::from(match s_gen.gateway_metrics_window.get() {
+                            crate::gateway::metrics::UsageWindow::Today => 0_i32,
+                            crate::gateway::metrics::UsageWindow::Last24h => 1,
+                            crate::gateway::metrics::UsageWindow::Last72h => 2,
+                        })
+                    })
+                    .w_full()
+                    .h(px(180.0))
+                    .child(
+                        grid()
+                            .stroke_color(resolve(t.border))
+                            .stroke_width(px(1.0)),
+                    )
+                    .child(
+                        bar()
+                            .value(RowAccessor::key("prompt"))
+                            .stack("tokens")
+                            .fill_color(resolve(t.primary))
+                            .corner_radii(bar_corner_top()),
+                    )
+                    .child(
+                        bar()
+                            .value(RowAccessor::key("completion"))
+                            .stack("tokens")
+                            .fill_color(resolve(t.chart_2))
+                            .corner_radii(bar_corner_top()),
+                    )
+                    .child(
+                        line()
+                            .y(RowAccessor::key("tps"))
+                            .scale(ValueScale::Y2)
+                            .curve(Curve::Linear)
+                            .stroke_color(resolve(t.chart_1))
+                            .stroke_width(px(1.8)),
+                    )
+                    .child(
+                        plot_axis()
+                            .placement(AxisPlacement::Left)
+                            .scale(ValueScale::Y)
+                            .format(TickFormat::from_fn(|v, _| {
+                                fmt_tokens(v.max(0.0) as u64).into()
+                            }))
+                            .label_class("text-[10px] text-muted-foreground"),
+                    )
+                    .child(
+                        plot_axis()
+                            .placement(AxisPlacement::Right)
+                            .scale(ValueScale::Y2)
+                            .format(TickFormat::from_fn(|v, _| format!("{v:.0}").into()))
+                            .label_class("text-[10px]"),
+                    )
+                    .child(
+                        plot_axis()
+                            .placement(AxisPlacement::Bottom)
+                            .tick_values(move || {
+                                let n = metrics_buckets(&s_ticks).len();
+                                vec![0.0, n.saturating_sub(1) as f64]
+                            })
+                            .label_class("text-[10px] text-muted-foreground"),
+                    ),
+            ),
+        )
         .child(metrics_model_table(s_table))
         .child(w::footnote("仅统计网关转发成功请求；token 以模型返回 usage 为准。"))
 }
 
-fn metrics_window_switch(st: AppState) -> View {
-    let mut row = view().flex_row().gap(px(4.0));
-    for win in crate::gateway::metrics::UsageWindow::ALL {
-        let st = st.clone();
-        let label = win.label();
-        let is = {
-            let st = st.clone();
-            move || st.gateway_metrics_window.get() == win
-        };
-        row = row.child(
-            w::ghost_button(label)
-                .px(px(8.0))
-                .py(px(4.0))
-                .text_size(px(11.0))
-                .text_color({
-                    let is = is.clone();
-                    move || if is() { theme().primary } else { theme().muted_foreground }
-                })
-                .on_press(move || st.gateway_metrics_window.set(win)),
-        );
-    }
-    row
+/// 柱子只圆顶端（堆叠柱的底端保持方角）。
+fn bar_corner_top() -> BarCornerRadii {
+    let mut radii = BarCornerRadii::default();
+    radii.top_left = px(2.0);
+    radii.top_right = px(2.0);
+    radii.bottom_left = px(0.0);
+    radii.bottom_right = px(0.0);
+    radii
+}
+
+fn legend_dot(label: &'static str, color: AdaptiveColor) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(view().w(px(8.0)).h(px(3.0)).rounded(px(1.5)).bg(color))
+        .child(w::footnote(label))
+}
+
+fn metrics_window_switch(st: AppState) -> impl IntoElement {
+    w::segmented(
+        ["今日", "24小时", "72小时"],
+        {
+            let s = st.clone();
+            move || match s.gateway_metrics_window.get() {
+                crate::gateway::metrics::UsageWindow::Today => 0,
+                crate::gateway::metrics::UsageWindow::Last24h => 1,
+                crate::gateway::metrics::UsageWindow::Last72h => 2,
+            }
+        },
+        move |i| {
+            st.gateway_metrics_window.set([
+                crate::gateway::metrics::UsageWindow::Today,
+                crate::gateway::metrics::UsageWindow::Last24h,
+                crate::gateway::metrics::UsageWindow::Last72h,
+            ][i]);
+        },
+    )
 }
 
 fn metrics_filtered(st: &AppState) -> (crate::gateway::metrics::UsageWindow, Vec<crate::gateway::metrics::UsageRecord>) {
@@ -935,118 +1547,115 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-fn metrics_token_chart(st: AppState) -> View {
-    let s = st.clone();
-    let muted = theme().muted_foreground;
-    view().w_full().gap(px(4.0))
-        .child(text("Token 用量（柱：输入/输出）").text_size(px(11.0)).text_color(muted))
-        .child(
-            canvas(move || {
-                let (window, recs) = metrics_filtered(&s);
-                let refs: Vec<&crate::gateway::metrics::UsageRecord> = recs.iter().collect();
-                let buckets = crate::gateway::metrics::bucket_records(&refs, window, crate::log::now_ms());
-                draw_token_bars(&buckets, theme().primary, theme().chart_2, theme().border)
-            })
-            .w_full()
-            .h(px(120.0)),
-        )
-}
-
-fn metrics_tps_chart(st: AppState) -> View {
-    let s = st.clone();
-    let muted = theme().muted_foreground;
-    view().w_full().gap(px(4.0))
-        .child(text("TPS（折线）").text_size(px(11.0)).text_color(muted))
-        .child(
-            canvas(move || {
-                let (window, recs) = metrics_filtered(&s);
-                let refs: Vec<&crate::gateway::metrics::UsageRecord> = recs.iter().collect();
-                let buckets = crate::gateway::metrics::bucket_records(&refs, window, crate::log::now_ms());
-                draw_tps_line(&buckets, theme().chart_1, theme().border)
-            })
-            .w_full()
-            .h(px(100.0)),
-        )
-}
-
-fn draw_token_bars(buckets: &[crate::gateway::metrics::Bucket], input: AdaptiveColor, output: AdaptiveColor, border: AdaptiveColor) -> Painter {
-    let mut p = Painter::new();
-    let w = 360.0f32; let h = 110.0f32;
-    let max_v = buckets.iter().map(|b| b.prompt_tokens + b.completion_tokens).max().unwrap_or(1).max(1) as f32;
-    let n = buckets.len().max(1) as f32;
-    let gap = 2.0;
-    let bw = ((w - 20.0) / n - gap).max(2.0);
-    p = p.stroke_style(resolve(border)).line_width(1.0).global_alpha(0.5)
-        .begin_path().move_to(10.0, h-10.0).line_to(w-10.0, h-10.0).stroke().global_alpha(1.0);
-    for (i, b) in buckets.iter().enumerate() {
-        let x = 10.0 + i as f32 * (bw + gap);
-        let total = (b.prompt_tokens + b.completion_tokens) as f32;
-        let ih = (b.prompt_tokens as f32 / max_v) * (h - 20.0);
-        let oh = (b.completion_tokens as f32 / max_v) * (h - 20.0);
-        if total <= 0.0 { continue; }
-        let y0 = h - 10.0 - ih;
-        p = p.fill_style(resolve(input)).begin_path()
-            .move_to(x, y0).line_to(x + bw, y0).line_to(x + bw, y0 + ih).line_to(x, y0 + ih).close_path().fill();
-        let y1 = y0 - oh;
-        p = p.fill_style(resolve(output)).begin_path()
-            .move_to(x, y1).line_to(x + bw, y1).line_to(x + bw, y1 + oh).line_to(x, y1 + oh).close_path().fill();
-    }
-    p
-}
-
-fn draw_tps_line(buckets: &[crate::gateway::metrics::Bucket], color: AdaptiveColor, border: AdaptiveColor) -> Painter {
-    let mut p = Painter::new();
-    let w = 360.0f32; let h = 90.0f32;
-    let max_v = buckets.iter().filter_map(|b| b.avg_tps()).fold(0.0f64, f64::max).max(1.0) as f32;
-    let n = buckets.len().max(1);
-    p = p.stroke_style(resolve(border)).line_width(1.0).global_alpha(0.5)
-        .begin_path().move_to(10.0, h-10.0).line_to(w-10.0, h-10.0).stroke().global_alpha(1.0);
-    let mut started = false;
-    p = p.stroke_style(resolve(color)).line_width(1.5).global_alpha(1.0).begin_path();
-    for (i, b) in buckets.iter().enumerate() {
-        let Some(v) = b.avg_tps() else { continue; };
-        let x = 10.0 + (i as f32 / (n.saturating_sub(1).max(1) as f32)) * (w - 20.0);
-        let y = (h - 10.0) - (v as f32 / max_v) * (h - 20.0);
-        if !started { p = p.move_to(x, y); started = true; } else { p = p.line_to(x, y); }
-    }
-    if started { p = p.stroke(); }
-    p
-}
-
 fn metrics_model_table(st: AppState) -> View {
     let s = st.clone();
+    let s_total = st.clone();
     let muted = theme().muted_foreground;
     view().w_full().gap(px(4.0))
         .child(text("按模型统计").text_size(px(11.0)).text_color(muted))
-        .child(each(
-            move || {
-                let (_w, recs) = metrics_filtered(&s);
-                let refs: Vec<&crate::gateway::metrics::UsageRecord> = recs.iter().collect();
-                let mut rows = crate::gateway::metrics::aggregate_by_model(&refs);
-                rows.truncate(8);
-                rows
-            },
-            |m: &crate::gateway::metrics::ModelStats| m.model.clone(),
-            move |item, _| model_stat_row(item.get()),
-        ))
+        .child(
+            nsh_base::table()
+                .accessibility_label("按模型统计")
+                .w_full()
+                .flex_col()
+                .child(
+                    nsh_base::table_header().w_full().flex_col().child(
+                        nsh_base::table_row()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(6.0))
+                            .child(
+                                nsh_base::table_head()
+                                    .flex_1()
+                                    .child(text("模型").text_size(px(10.0)).text_color(muted)),
+                            )
+                            .child(
+                                nsh_base::table_head()
+                                    .w(px(110.0))
+                                    .items_end()
+                                    .child(
+                                        text("请求 · TPS")
+                                            .text_size(px(10.0))
+                                            .text_color(muted),
+                                    ),
+                            ),
+                    ),
+                )
+                .child(
+                    nsh_base::table_body().w_full().flex_col().child(each(
+                        move || {
+                            let (_w, recs) = metrics_filtered(&s);
+                            let refs: Vec<&crate::gateway::metrics::UsageRecord> =
+                                recs.iter().collect();
+                            let mut rows = crate::gateway::metrics::aggregate_by_model(&refs);
+                            rows.truncate(8);
+                            rows
+                        },
+                        |m: &crate::gateway::metrics::ModelStats| m.model.clone(),
+                        move |item, _| {
+                            let (_w, recs) = metrics_filtered(&s_total);
+                            let refs: Vec<&crate::gateway::metrics::UsageRecord> =
+                                recs.iter().collect();
+                            let total: u64 = crate::gateway::metrics::aggregate_by_model(&refs)
+                                .iter()
+                                .map(|m| m.total_tokens)
+                                .sum();
+                            model_stat_row(item.get(), total)
+                        },
+                    )),
+                ),
+        )
 }
 
-fn model_stat_row(m: crate::gateway::metrics::ModelStats) -> View {
+fn model_stat_row(
+    m: crate::gateway::metrics::ModelStats,
+    total: u64,
+) -> impl IntoElement {
     let muted = theme().muted_foreground;
     let fg = theme().foreground;
     let tps = m.avg_tps.map(|v| format!("{v:.1} tok/s")).unwrap_or_else(|| "-".into());
     let ttft = m.avg_ttft_ms.map(|v| format!("{v}ms")).unwrap_or_else(|| "-".into());
-    view().w_full().py(px(4.0)).gap(px(2.0))
+    let share = if total == 0 { 0.0 } else { m.total_tokens as f32 / total as f32 };
+    nsh_base::table_row()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .px(px(6.0))
+        .py(px(4.0))
+        .gap(px(6.0))
+        .rounded(px(4.0))
+        .bg(theme().chart_3.opacity(share * 0.22))
         .child(
-            view().w_full().flex_row().justify_between().items_center()
-                .child(text(m.model.clone()).text_size(px(12.0)).text_color(fg).truncate())
-                .child(text(format!("{} 次 · {tps}", m.requests)).text_size(px(10.0)).text_color(muted))
+            nsh_base::table_cell()
+                .flex_1()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    text(m.model.clone())
+                        .text_size(px(12.0))
+                        .text_color(fg)
+                        .truncate()
+                        .tooltip(text(m.model.clone())),
+                )
+                .child(w::footnote(format!(
+                    "入 {} / 出 {} / 总 {} · TTFT {}",
+                    fmt_tokens(m.prompt_tokens),
+                    fmt_tokens(m.completion_tokens),
+                    fmt_tokens(m.total_tokens),
+                    ttft
+                ))),
         )
         .child(
-            w::footnote(format!(
-                "入 {} / 出 {} / 总 {} · TTFT {}",
-                fmt_tokens(m.prompt_tokens), fmt_tokens(m.completion_tokens), fmt_tokens(m.total_tokens), ttft
-            ))
+            nsh_base::table_cell()
+                .w(px(110.0))
+                .items_end()
+                .child(
+                    text(format!("{} 次 · {tps}", m.requests))
+                        .text_size(px(10.0))
+                        .text_color(muted),
+                ),
         )
 }
 
@@ -1211,27 +1820,23 @@ fn usage_meter_row(
                 ),
         )
         .child(
-            view()
+            nsh_base::progress()
+                .value(move || m4().map(|m| m.percent as f32).unwrap_or(0.0))
                 .w_full()
-                .h(px(6.0))
-                .rounded(px(3.0))
-                .bg(border)
-                .overflow_hidden()
-                .child(
-                    view()
-                        .h_full()
+                .track_style(move |s| {
+                    s.w_full()
+                        .h(px(6.0))
                         .rounded(px(3.0))
-                        .bg(move || match m3() {
-                            Some(m) if m.is_rate_limited() || m.percent >= 90 => w::danger(),
-                            Some(m) if m.percent >= 70 => w::warning(),
-                            _ => w::success(),
-                        })
-                        .w(move || {
-                            let pct = m4().map(|m| m.percent).unwrap_or(0) as f32;
-                            // 以 320px 为基准宽度渲染条形；容器会裁剪。
-                            px((320.0 * (pct / 100.0)).max(0.0))
-                        }),
-                ),
+                        .overflow_hidden()
+                        .bg(border)
+                })
+                .indicator_style(move |s| {
+                    s.h_full().rounded(px(3.0)).bg(move || match m3() {
+                        Some(m) if m.is_rate_limited() || m.percent >= 90 => w::danger(),
+                        Some(m) if m.percent >= 70 => w::warning(),
+                        _ => w::success(),
+                    })
+                }),
         )
         .child(
             text(move || {

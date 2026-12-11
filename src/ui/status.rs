@@ -3,7 +3,7 @@
 use nsh_base::{progress, theme};
 use nsh_core::prelude::*;
 
-use super::state::{fmt_mmss, AppState, Phase};
+use super::state::{AppState, Phase};
 use super::widgets as w;
 use crate::probe::Sample;
 
@@ -29,16 +29,6 @@ pub fn page(st: AppState) -> View {
                 .child(threshold_section(st)),
         ),
     )
-}
-
-/// 运行阶段对应的颜色（标题栏、页脚、状态点共用）。
-pub fn phase_color(phase: &Phase) -> AdaptiveColor {
-    match phase {
-        Phase::Idle => w::success(),
-        Phase::Probing | Phase::Applying => w::accent(),
-        Phase::Paused => w::warning(),
-        Phase::Error(_) => w::danger(),
-    }
 }
 
 /// 检测进度：阶段、当前 IP、完成数、进度条。
@@ -358,25 +348,38 @@ fn candidates_section(st: AppState) -> View {
                             .w_full()
                             .p(px(8.0))
                             .gap(px(2.0))
-                            .child(header_row())
-                            .child(each(
-                                move || {
-                                    let mut v = s2.candidates.get();
-                                    v.truncate(CANDIDATE_ROWS);
-                                    v
-                                },
-                                |x: &Sample| x.ip.clone(),
-                                {
-                                    let s4 = s3.clone();
-                                    move |item, _i| {
-                                        let cur = {
-                                            let s5 = s4.clone();
-                                            move || s5.current.get().map(|c| c.ip)
-                                        };
-                                        row(item.get(), cur())
-                                    }
-                                },
-                            ))
+                            .child(
+                                nsh_base::table()
+                                    .accessibility_label("候选节点")
+                                    .w_full()
+                                    .flex_col()
+                                    .child(
+                                        nsh_base::table_header()
+                                            .w_full()
+                                            .flex_col()
+                                            .child(header_row()),
+                                    )
+                                    .child(
+                                        nsh_base::table_body().w_full().flex_col().child(each(
+                                            move || {
+                                                let mut v = s2.candidates.get();
+                                                v.truncate(CANDIDATE_ROWS);
+                                                v
+                                            },
+                                            |x: &Sample| x.ip.clone(),
+                                            {
+                                                let s4 = s3.clone();
+                                                move |item, _i| {
+                                                    let cur = {
+                                                        let s5 = s4.clone();
+                                                        move || s5.current.get().map(|c| c.ip)
+                                                    };
+                                                    row(item.get(), cur())
+                                                }
+                                            },
+                                        )),
+                                    ),
+                            )
                             .child(w::footnote(move || {
                                 let total = s3.candidates.get().len();
                                 if total > CANDIDATE_ROWS {
@@ -391,10 +394,10 @@ fn candidates_section(st: AppState) -> View {
         )
 }
 
-fn header_row() -> View {
+fn header_row() -> impl IntoElement {
     let t = theme();
     let cell = |label: &'static str, width: f32, align_right: bool| {
-        let mut v = view().w(px(width)).child(
+        let mut v = nsh_base::table_head().w(px(width)).child(
             text(label)
                 .text_size(px(11.0))
                 .text_color(t.muted_foreground),
@@ -404,14 +407,14 @@ fn header_row() -> View {
         }
         v
     };
-    view()
+    nsh_base::table_row()
         .w_full()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .pb(px(4.0))
-        .child(cell("", 16.0, false))
-        .child(view().flex_1().child(
+        .child(nsh_base::table_head().w(px(16.0)))
+        .child(nsh_base::table_head().flex_1().child(
             text("IP").text_size(px(11.0)).text_color(t.muted_foreground),
         ))
         .child(cell("机房", 44.0, false))
@@ -420,10 +423,10 @@ fn header_row() -> View {
         .child(cell("", 40.0, false))
 }
 
-fn row(sample: Sample, current_ip: Option<String>) -> View {
+fn row(sample: Sample, current_ip: Option<String>) -> impl IntoElement {
     let t = theme();
     let is_current = current_ip.as_deref() == Some(sample.ip.as_str());
-    view()
+    nsh_base::table_row()
         .w_full()
         .flex_row()
         .items_center()
@@ -432,20 +435,20 @@ fn row(sample: Sample, current_ip: Option<String>) -> View {
         .px(px(4.0))
         .rounded(w::control_radius())
         .when(is_current, |v| v.bg(t.muted))
-        .child(view().w(px(16.0)).child(w::dot(
+        .child(nsh_base::table_cell().w(px(16.0)).child(w::dot(
             if is_current { w::success() } else { t.border },
             is_current,
         )))
-        .child(view().flex_1().child(w::mono(sample.ip.clone(), 12.0)))
-        .child(view().w(px(44.0)).child(w::badge(sample.colo.clone(), w::accent())))
+        .child(nsh_base::table_cell().flex_1().child(w::mono(sample.ip.clone(), 12.0)))
+        .child(nsh_base::table_cell().w(px(44.0)).child(w::badge(sample.colo.clone(), w::accent())))
         .child(
-            view().w(px(44.0)).items_end().child(
+            nsh_base::table_cell().w(px(44.0)).items_end().child(
                 text(format!("{}", sample.tcp_ms))
                     .text_size(px(12.0))
                     .text_color(t.muted_foreground),
             ),
         )
-        .child(view().w(px(44.0)).items_end().child(
+        .child(nsh_base::table_cell().w(px(44.0)).items_end().child(
             text(format!("{}", sample.rank_ms()))
                 .text_size(px(12.0))
                 .text_color(if is_current {
@@ -455,7 +458,7 @@ fn row(sample: Sample, current_ip: Option<String>) -> View {
                 }),
         ))
         .child(
-            view().w(px(40.0)).child(w::footnote(if is_current {
+            nsh_base::table_cell().w(px(40.0)).child(w::footnote(if is_current {
                 "生效"
             } else {
                 ""
@@ -472,7 +475,7 @@ fn probe_section(st: AppState) -> View {
         vec![
             w::row("检测周期", "自动检测并应用的间隔", {
                 let s3 = s2.clone();
-                view()
+                nsh_base::toggle_group()
                     .flex_row()
                     .gap(px(6.0))
                     .children([10u32, 30, 60].map(|m| {
@@ -520,7 +523,7 @@ fn interval_button(
     minutes: u32,
     active: impl Fn() -> bool + Clone + 'static,
     on_press: impl Fn() + 'static,
-) -> nsh_base::ButtonElement {
+) -> nsh_base::ToggleElement {
     let t = theme();
     let (primary, secondary, accent_bg, primary_fg, fg, border) = (
         t.primary,
@@ -530,10 +533,15 @@ fn interval_button(
         t.foreground,
         t.border,
     );
-    let a_bg = active.clone();
     let a_fg = active.clone();
     let a_hover = active.clone();
-    nsh_base::button()
+    nsh_base::toggle()
+        .pressed(active)
+        .on_change(move |next: &bool| {
+            if *next {
+                on_press();
+            }
+        })
         .h(px(32.0))
         .px(px(10.0))
         .flex_row()
@@ -542,7 +550,8 @@ fn interval_button(
         .rounded(w::control_radius())
         .border_1()
         .border_color(border)
-        .bg(move || if a_bg() { primary } else { secondary })
+        .bg(secondary)
+        .pressed_style(move |s| s.bg(primary))
         .hover(move |s| {
             if a_hover() {
                 s.bg(primary.map(|c| c.darken(0.08)))
@@ -556,7 +565,6 @@ fn interval_button(
                 .text_size(px(12.0))
                 .text_color(move || if a_fg() { primary_fg } else { fg }),
         )
-        .on_press(move || on_press())
 }
 
 // ------------------------------------------------------------ 域名
@@ -760,77 +768,4 @@ fn threshold_section(st: AppState) -> View {
             }),
         ],
     )
-}
-
-/// 页脚状态栏：运行阶段与倒计时 + 提权状态 + 版本（所有页面共用）。
-pub fn footer(st: AppState) -> View {
-    let t = theme();
-    let muted = t.muted_foreground;
-    let s = st.clone();
-    let s2 = st.clone();
-    let breath = st.breath;
-    view()
-        .w_full()
-        .px(px(16.0))
-        .py(px(6.0))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .border_t_1()
-        .border_color(t.border)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .w(px(8.0))
-                        .h(px(8.0))
-                        .rounded_full()
-                        .bind_opacity(&breath)
-                        .bg(move || phase_color(&s.phase.get())),
-                )
-                .child(
-                    text(move || {
-                        let phase = s.phase.get();
-                        let left = s.countdown.get();
-                        match phase {
-                            Phase::Paused => format!("已暂停 · 剩余 {}", fmt_mmss(left)),
-                            Phase::Probing | Phase::Applying => "进行中…".to_string(),
-                            _ => format!("下次检测 {}", fmt_mmss(left)),
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .text_color(muted),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    text(move || {
-                        if s2.task_ready.get() {
-                            "提权 ✓".to_string()
-                        } else {
-                            "提权 ⚠".to_string()
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .text_color(move || {
-                        if s2.task_ready.get() {
-                            muted
-                        } else {
-                            w::warning()
-                        }
-                    }),
-                )
-                .child(
-                    text(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .text_size(px(12.0))
-                        .text_color(muted),
-                ),
-        )
 }

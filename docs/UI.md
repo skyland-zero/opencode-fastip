@@ -1,8 +1,11 @@
 # opencode-fastip · UI 框线设计
 
 > 纯 Rust / NSH 窗口应用。所有控件名对应 `nsh_base` 实际导出（已核 `base.d.ts`）：
-> `Button` `ToggleGroup` `Switch` `Slider` `NumberInput` `Select` `Badge` `Progress`
-> `DataTable` `Accordion` `Sheet` `Dialog` `Tooltip` `Popover` `Toast` `Tabs`/`Tab` `Input` `TextView`
+> `Button` `ToggleGroup` `Switch` `Slider` `NumberInput` `Select` `Progress`
+> `DataTable` `Table` `Accordion` `Sheet` `Dialog` `Tooltip` `Popover` `Toast` `Tabs`/`Tab` `Input` `TextView`
+>
+> 注：`Badge` 在 nsh-base 0.9.0 中没有导出，UI 里的 badge 是自绘的；
+> `Terminal` 是连接程序的终端模拟器，只读日志用 `TextView`（代码块）。
 
 ---
 
@@ -36,7 +39,7 @@
 │  ┌────────────────────────────────────────────────┐ │
 │  │  当前生效                                      │ │ 主卡片 ~132
 │  │                                                │ │
-│  │  104.18.32.1                    SIN · 66 ms    │ │ 24 semibold / Badge
+│  │  104.18.32.1                    SIN · 66 ms    │ │ 24 semibold / 自绘 badge
 │  │  opencode.ai · www · api                       │ │ 13 muted
 │  │  TLS 148 ms · 12:04 应用 · 来自第 3 次检测      │ │ 12 muted
 │  └────────────────────────────────────────────────┘ │
@@ -48,7 +51,7 @@
 │  候选 (8)                          按 TLS 升序 ⌄     │ 段标题 20
 │  ┌────────────────────────────────────────────────┐ │
 │  │ ●  104.18.32.1    SIN    66     148    生效    │ │
-│  │ ○  172.64.32.1    SIN    67     233            │ │ DataTable
+│  │ ○  172.64.32.1    SIN    67     233            │ │ Table
 │  │ ○  172.64.40.1    SIN    71     169      ＊    │ │ 行高 32
 │  │ ○  172.64.152.1   SIN    78     181            │ │
 │  │ ○  162.159.24.1   SIN   106     223            │ │
@@ -73,7 +76,7 @@
 |---|---|---|---|
 | 状态点 | 20 | ● 生效 / ○ 候选 | 只有当前生效的那行实心 |
 | IP | 140 | `104.18.32.1` | 等宽字体 |
-| 机房 | 56 | `SIN` | Badge；非首选机房用弱色 |
+| 机房 | 56 | `SIN` | 自绘 badge；非首选机房用弱色 |
 | TCP | 56 | `66` | 右对齐，单位在表头 |
 | TLS | 56 | `148` | 右对齐，排序主键 |
 | 操作 | 48 | `＊` / `生效` | `＊`=钉子（手动固定） |
@@ -92,7 +95,7 @@
 
 ## 2. 主窗口 · 设置页
 
-同窗口切换，内容可滚动（`Scroll`）。五个分区，前四个常显，最后一个 `Accordion` 折叠。
+同窗口切换，内容可滚动（`Scroll`）。分区 + 一设置/功能一卡；卡片类型见 §10。
 
 ```
 ┌─────────────────────────────────────────────────────┐
@@ -174,7 +177,7 @@
 │  ┌────────────────────────────────────────────────┐ │
 │  │ 12:04:11  apply   SIN 66ms   写 hosts ✓        │ │
 │  │ 12:04:11  flush   ipconfig /flushdns ✓         │ │
-│  │ 11:34:02  probe   762 候选 → 可达 283 → 9 合格 │ │ Terminal
+│  │ 11:34:02  probe   762 候选 → 可达 283 → 9 合格 │ │ TextView
 │  │ 11:34:02  skip    当前最优，不切换             │ │ 等宽 12
 │  │ 10:04:31  error   提权任务未响应 (ETIMEDOUT)   │ │
 │  │ 09:11:55  apply   SIN 71 → SIN 66              │ │
@@ -184,7 +187,7 @@
 └─────────────────────────────────────────────────────┘
 ```
 
-用 `Terminal` 组件（等宽、可选中、自动滚到底）。
+用 `TextView` 的代码块（等宽、可选中、可复制）；日志页外层负责滚动。
 
 ---
 
@@ -266,15 +269,15 @@
 | 窗口 / 根 | `app_window().id("main").content(..)` |
 | 视图切换 | `ToggleGroup`（或 `Tabs`+`Tab`，取实现简单者） |
 | 状态条 | `view` + `text` + `Progress`（检测中） |
-| 主卡片 | `view` + `Badge` |
+| 主卡片 | `view` + 自绘 badge |
 | 按钮行 | `button()` ×3，主按钮用 `primary` |
-| 候选表 | `DataTable`（可排序），放在 `flex_1()` + `Scroll` 里 |
+| 候选表 | `Table`（语义表格）；需要排序/选中时换 `DataTable`，放在 `flex_1()` + `Scroll` 里 |
 | 历史 | 简单 `view` 列表（不虚拟化，最多 20 条） |
-| 设置分区 | `view` + 段标题；高级用 `Accordion` |
+| 设置分区 | `setting` / `feature` / `setting_with_body` 三种卡；一设置/功能一卡 |
 | 机房列表 | `view` 行 + 拖动手柄（`PanResponder`）+ `Button`(↑↓✕) 回退 |
 | 二次确认 | `AlertDialog` |
 | 操作反馈 | `Toast` |
-| 日志 | `Terminal` |
+| 日志 | `TextView`（代码块） |
 
 ---
 
@@ -297,7 +300,7 @@
 | 2 | **候选表内部滚动** | `flex_1()` + `Scroll`；不做“还有 N 个”；最小窗高保 3 行 |
 | 3 | **每次应用都二次确认** | 手动路径必弹 `AlertDialog`；自动定时路径不弹 |
 | 4 | **机房拖动排序** | 以拖动为主，`↑↓` 保留为键盘/无障碍回退 |
-| 5 | **日志页一起做** | M4 交付，`Terminal` 组件 + 级别/动作筛选 |
+| 5 | **日志页一起做** | M4 交付，`TextView`（代码块）+ 级别/动作筛选 |
 
 ---
 
@@ -315,8 +318,52 @@
 
 ### 9.2 日志页
 
-- 组件：`Terminal`（等宽、可选中、自动滚底）
+- 组件：`TextView` 的代码块（等宽、可选中、可复制），外层滚动
 - 筛选：级别（全部/信息/跳过/错误）+ 动作（全部/探测/决策/应用/提权）
 - 每行：`时:分:秒  动作  摘要`，过长省略 + `Tooltip`
 - 条数上限 500（环形），「导出」写 `dataDir/logs/export-<ts>.log`
 - **不记录**：完整候选表正文（体积大）、trace 原始响应（只记解析结果）
+
+---
+
+## 10. 设置卡布局（Argus 规则）
+
+设置页不是“同类设置塞一张卡”，而是**一个设置 / 一个功能一张卡**。三种卡：
+
+| 卡型 | 用途 | 结构 |
+|---|---|---|
+| `setting` | 一个设置项 | 左图标 + 标题/说明，右侧控件；一个设置的多个控件可放同一个右侧容器 |
+| `feature` | 一个有状态的功能 | 上半：图标 + 标题/说明 + 状态胶囊；分隔线；下半：状态说明 + 操作 |
+| `setting_with_body` | 一个设置 + 列表/表格 | 头部同 `setting`；body 缩进到标题列，放 chips、模型行、参数表 |
+
+### 网关
+
+- 每个字段一张 `setting`：客户端供应商、客户端 key、上游地址、上游 key、目录首选协议、启用网关、监听地址、代理范围、代理地址、代理用户名、代理密码、配置文件。
+- 代理例外、路由组、直连模型各一张 `setting_with_body`。
+
+### 接入
+
+- 接入对象：`feature`（状态胶囊 + 供应商/地址/网关/模型数/更新时间 + 客户端切换）。
+- 配置文件：`setting`。
+- 模型（路由组 + 目录）：`setting_with_body`。
+- 默认模型、pi scoped models：各一张 `setting`。
+- 应用与撤销：`feature`（状态胶囊 + 结果 + 应用/撤销）。
+- 备份：`feature`（有记录/无记录 + 最近记录 + 打开目录）。
+
+### 设置
+
+- 系统：开机自启、界面动画各一张 `setting`。
+- 权限：提权任务一张 `feature`（已就绪/未就绪 + 注册/修复 + 重新检查）。
+- 高级（只读）：参数与路径一张 `setting_with_body`，描述里带版本，body 直接列参数。
+
+---
+
+## 11. 打包与主题
+
+`nsh package` 生成的 Rust runner 不会执行 `src/main.rs` 里手写的 `.tokens(...)`。主题必须写在 `nsh.json`：
+
+```json
+"theme": "theme.json"
+```
+
+当前 `theme.json` 是唯一来源，`src/ui/theme.rs` 用 `include_str!("../../theme.json")` 读取同一份。只改 `theme.rs` 不会影响打包后的安装包。
