@@ -94,7 +94,9 @@ $candidates = @(
     (Join-Path $PSScriptRoot '..\target\debug\apply-hosts.exe')
 ) | ForEach-Object { [System.IO.Path]::GetFullPath($_) }
 
-$source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+# 取最新构建的 helper：开发机上 release 往往比 debug 旧，固定按目录顺序挑会把旧 exe 装回去。
+$source = $candidates | Where-Object { Test-Path $_ } |
+    Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending | Select-Object -First 1
 if (-not $source) {
     Write-Host "找不到 apply-hosts.exe。先构建：" -ForegroundColor Red
     Write-Host "  cargo build --release --bin apply-hosts"
@@ -207,10 +209,12 @@ Write-Ok "已注册（RunLevel = HighestAvailable，无触发器，按需运行�
 
 # ---------- 4. 验证 ----------
 Write-Step "验证任务属性 ..."
-$info = & $Schtasks /Query /TN $TaskName /V /FO LIST 2>$null | Out-String
-if ($info -match 'Highest') { Write-Ok "运行级别: 最高" } else { Write-Warn2 "未确认运行级别" }
-if ($info -match '--work-dir') { Write-Ok "固定工作目录: $WorkDir" } else { Write-Warn2 "未确认 --work-dir 参数" }
-if ($info -match 'Ready|就绪') { Write-Ok "状态: 就绪" } else { Write-Warn2 "状态未知" }
+# 运行级别和参数只在 /XML 里出现；/V /FO LIST 看不到，别误报 [!]。
+$xmlInfo = & $Schtasks /Query /TN $TaskName /XML 2>$null | Out-String
+$stateInfo = & $Schtasks /Query /TN $TaskName /V /FO LIST 2>$null | Out-String
+if ($xmlInfo -match 'HighestAvailable') { Write-Ok "运行级别: 最高" } else { Write-Warn2 "未确认运行级别" }
+if ($xmlInfo -match '--work-dir') { Write-Ok "固定工作目录: $WorkDir" } else { Write-Warn2 "未确认 --work-dir 参数" }
+if ($stateInfo -match 'Ready|就绪') { Write-Ok "状态: 就绪" } else { Write-Warn2 "状态未知" }
 
 Write-Host ""
 Write-Host "完成。helper: $Helper" -ForegroundColor Cyan

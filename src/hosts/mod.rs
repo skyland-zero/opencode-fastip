@@ -8,6 +8,12 @@ pub mod elevate;
 
 use std::path::PathBuf;
 
+/// 编译进 `apply-hosts.exe` 的协议标记。
+///
+/// 主进程读取计划任务指向的 helper 文件，靠它判断 helper 是否与当前的
+/// pending/参数协议匹配。只查任务 XML 不够：XML 可以是新版，指向的 exe 却还是旧版。
+pub const HELPER_PROTOCOL_MARKER: &[u8] = b"opencode-fastip-helper-v2";
+
 use hosts_core::{ApplyResult, HostsEntry, Pending};
 
 use crate::config::Config;

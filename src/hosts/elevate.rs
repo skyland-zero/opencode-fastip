@@ -85,7 +85,35 @@ fn task_xml_is_ready(xml: &str) -> bool {
         && xml.contains("HighestAvailable")
 }
 
-/// 查询任务 XML，并按新版动作参数判断是否就绪。
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// 任务 XML 里 `<Command>` 指向的 helper 路径。
+fn helper_path(xml: &str) -> Option<String> {
+    let start = xml.find("<Command>")? + "<Command>".len();
+    let rest = xml.get(start..)?;
+    let end = rest.find("</Command>")?;
+    Some(xml_unescape(rest.get(..end)?))
+}
+
+/// helper 二进制是否带有当前协议标记。
+///
+/// 任务 XML 是新版不代表指向的 exe 是新版：旧 exe 会因为没有 `--work-dir`
+/// 直接以退出码 2 失败，且不写 result.json，主进程只能等到超时。
+fn helper_is_current(path: &str) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let marker = crate::hosts::HELPER_PROTOCOL_MARKER;
+    bytes.windows(marker.len()).any(|w| w == marker)
+}
+
+/// 查询任务 XML，并按新版动作参数与 helper 二进制版本判断是否就绪。
 pub fn task_status() -> TaskStatus {
     let mut cmd = Command::new(schtasks_path());
     cmd.args(["/Query", "/TN", TASK_NAME, "/XML"]);
@@ -96,11 +124,16 @@ pub fn task_status() -> TaskStatus {
         _ => return TaskStatus::Missing,
     };
     let xml = decode_xml(&out.stdout);
-    if task_xml_is_ready(&xml) {
-        TaskStatus::Ready
-    } else {
-        TaskStatus::Outdated
+    if !task_xml_is_ready(&xml) {
+        return TaskStatus::Outdated;
     }
+    let Some(path) = helper_path(&xml) else {
+        return TaskStatus::Outdated;
+    };
+    if !helper_is_current(&path) {
+        return TaskStatus::Outdated;
+    }
+    TaskStatus::Ready
 }
 
 /// 任务是否存在（不判断是否为新版）。
@@ -214,6 +247,33 @@ mod tests {
 
         let no_bom: Vec<u8> = xml.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         assert!(decode_xml(&no_bom).contains("--work-dir"));
+    }
+
+    #[test]
+    fn helper_path_from_task_xml() {
+        let xml = r"<Task><Actions><Exec><Command>C:\Program Files\A&amp;B\apply-hosts.exe</Command><Arguments>--work-dir</Arguments></Exec></Actions></Task>";
+        assert_eq!(
+            helper_path(xml).as_deref(),
+            Some(r"C:\Program Files\A&B\apply-hosts.exe")
+        );
+        assert_eq!(helper_path("<Task/>"), None);
+    }
+
+    #[test]
+    fn helper_marker_check_distinguishes_versions() {
+        let dir = std::env::temp_dir().join(format!("fastip-marker-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let new = dir.join("new.exe");
+        let old = dir.join("old.exe");
+        let mut content = b"prefix ".to_vec();
+        content.extend_from_slice(crate::hosts::HELPER_PROTOCOL_MARKER);
+        content.extend_from_slice(b" suffix");
+        std::fs::write(&new, content).unwrap();
+        std::fs::write(&old, b"prefix --work-dir --result suffix").unwrap();
+        assert!(helper_is_current(&new.to_string_lossy()));
+        assert!(!helper_is_current(&old.to_string_lossy()));
+        assert!(!helper_is_current(&dir.join("missing.exe").to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

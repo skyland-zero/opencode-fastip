@@ -26,6 +26,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hosts_core::{ApplyResult, Pending, validate_pinned};
 
+/// 协议标记，必须留在二进制里：主进程据此识别计划任务指向的 helper 是否为新版。
+/// 与 `hosts::HELPER_PROTOCOL_MARKER` 保持一致。
+const PROTOCOL_MARKER: &str = "opencode-fastip-helper-v2";
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -167,7 +171,7 @@ fn main() -> ExitCode {
     let Some(pending_path) = args.next() else {
         eprintln!(
             "用法: apply-hosts <pending.json> [--result <result.json>] [--work-dir <dir>] \
-             [--dry-run] [--hosts <hosts path>] [--no-flush]"
+             [--dry-run] [--hosts <hosts path>] [--no-flush]  (protocol {PROTOCOL_MARKER})"
         );
         return ExitCode::from(2);
     };
