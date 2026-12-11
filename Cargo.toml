@@ -7,6 +7,19 @@ publish = false
 [workspace]
 members = ["crates/hosts-core"]
 
+# 开发构建的体积控制：
+# - 自己的代码只保留行号表（panic 回溯仍能显示文件和行号）；
+# - 依赖 / 构建脚本不带调试信息，PDB 体积主要来自它们。
+# 需要完整变量级调试时，把 debug 改回 2（或临时去掉这几段）。
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.dev.build-override]
+debug = 0
+
 [dependencies]
 nsh-core = "0.9.0"
 nsh-base = "0.9.0"
