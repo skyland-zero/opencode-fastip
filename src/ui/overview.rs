@@ -1514,8 +1514,9 @@ fn metrics_filtered(st: &AppState) -> (crate::gateway::metrics::UsageWindow, Vec
     let now = crate::log::now_ms();
     let all = st.gateway_metrics.get();
     let recs: Vec<crate::gateway::metrics::UsageRecord> = all
-        .into_iter()
+        .iter()
         .filter(|r| r.ts_ms >= crate::gateway::metrics::window_start(window, now) && r.ts_ms <= now)
+        .cloned()
         .collect();
     (window, recs)
 }

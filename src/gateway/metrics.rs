@@ -154,7 +154,7 @@ pub fn append_record(rec: &UsageRecord) -> std::io::Result<()> {
     f.write_all(line.as_bytes())
 }
 
-pub fn compact_file(records: &VecDeque<UsageRecord>) -> std::io::Result<()> {
+pub fn compact_file(records: &[UsageRecord]) -> std::io::Result<()> {
     let path = usage_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

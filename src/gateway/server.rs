@@ -71,8 +71,8 @@ const RECENT_MAX: usize = 64;
 
 /// 共享状态。
 pub struct GatewayState {
-    pub config: RwLock<GatewayConfig>,
-    pub catalog: RwLock<Catalog>,
+    pub config: RwLock<Arc<GatewayConfig>>,
+    pub catalog: RwLock<Arc<Catalog>>,
     /// 上游客户端；代理/地址/key/超时变了会整体换掉（见 [`Self::update_config`]）。
     pub upstream: RwLock<Upstream>,
     /// 每个组的轮换计数（rotate / weight）。
@@ -162,7 +162,8 @@ impl GatewayState {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         if n % 200 == 0 {
-            let snap = self.metrics.lock().unwrap().clone();
+            let snap: Vec<crate::gateway::metrics::UsageRecord> =
+                self.metrics.lock().unwrap().iter().cloned().collect();
             if let Err(e) = crate::gateway::metrics::compact_file(&snap) {
                 log::warn!("压缩 gateway-usage.jsonl 失败: {e}");
             }
@@ -170,8 +171,8 @@ impl GatewayState {
     }
 
     /// 获取 72 小时内的用量记录（按时间正序）。
-    pub fn recent_metrics(&self) -> Vec<crate::gateway::metrics::UsageRecord> {
-        self.metrics.lock().unwrap().iter().cloned().collect()
+    pub fn recent_metrics(&self) -> Arc<Vec<crate::gateway::metrics::UsageRecord>> {
+        Arc::new(self.metrics.lock().unwrap().iter().cloned().collect())
     }
 
     fn next_seq(&self) -> u64 {
@@ -229,7 +230,7 @@ impl GatewayState {
             *self.upstream.write().unwrap() = upstream;
         }
 
-        *self.config.write().unwrap() = cfg;
+        *self.config.write().unwrap() = Arc::new(cfg);
         Ok(notes)
     }
 }
@@ -265,8 +266,8 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
     let loaded_metrics = crate::gateway::metrics::load_recent(crate::log::now_ms());
     let initial_metrics_version = u64::from(!loaded_metrics.is_empty());
     let st = Arc::new(GatewayState {
-        config: RwLock::new(cfg.clone()),
-        catalog: RwLock::new(catalog),
+        config: RwLock::new(Arc::new(cfg.clone())),
+        catalog: RwLock::new(Arc::new(catalog)),
         upstream: RwLock::new(upstream),
         rounds: Mutex::new(BTreeMap::new()),
         sessions: Mutex::new(BTreeMap::new()),
@@ -327,7 +328,7 @@ async fn refresh_catalog(st: &GatewayState) {
                 }
             }
             log::info!("模型目录已更新: {} 个模型", cat.models.len());
-            *st.catalog.write().unwrap() = cat;
+            *st.catalog.write().unwrap() = Arc::new(cat);
         }
         Err(e) => {
             let n = st.catalog.read().unwrap().models.len();
@@ -1091,8 +1092,8 @@ mod tests {
         )
         .unwrap();
         Arc::new(GatewayState {
-            config: RwLock::new(cfg),
-            catalog: RwLock::new(cat),
+            config: RwLock::new(Arc::new(cfg)),
+            catalog: RwLock::new(Arc::new(cat)),
             upstream: RwLock::new(upstream),
             rounds: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(BTreeMap::new()),
@@ -1201,7 +1202,7 @@ mod tests {
     #[tokio::test]
     async fn config_hot_update_applies_immediately() {
         let st = state(GatewayConfig::default(), cat());
-        let mut cfg = st.config.read().unwrap().clone();
+        let mut cfg = st.config.read().unwrap().as_ref().clone();
         let g = cfg
             .groups
             .iter_mut()
@@ -1230,7 +1231,7 @@ mod tests {
         let cfg = GatewayConfig::default();
         let listen = cfg.listen.clone();
         let st = state(cfg, cat());
-        let mut next = st.config.read().unwrap().clone();
+        let mut next = st.config.read().unwrap().as_ref().clone();
         next.listen = "127.0.0.1:9999".into();
         next.enabled = false;
 

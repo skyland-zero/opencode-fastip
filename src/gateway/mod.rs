@@ -58,7 +58,7 @@ pub fn recent_routes() -> Vec<server::RouteEvent> {
 }
 
 /// 最近 72 小时用量记录（给 UI 读；网关未启动时为空）。
-pub fn recent_metrics() -> Vec<metrics::UsageRecord> {
+pub fn recent_metrics() -> Arc<Vec<metrics::UsageRecord>> {
     with_state(|s| s.recent_metrics())
 }
 

@@ -404,7 +404,7 @@ pub struct AppState {
     /// 额度是否正在刷新。
     pub gateway_usage_loading: Signal<bool>,
     /// 网关用量记录（最近 72 小时）。
-    pub gateway_metrics: Signal<Vec<crate::gateway::metrics::UsageRecord>>,
+    pub gateway_metrics: Signal<std::sync::Arc<Vec<crate::gateway::metrics::UsageRecord>>>,
     /// 用量统计窗口。
     pub gateway_metrics_window: Signal<crate::gateway::metrics::UsageWindow>,
     buf: Stored<LogBuffer>,
@@ -519,7 +519,7 @@ impl AppState {
             gateway_usage: signal(None),
             gateway_usage_error: signal(None),
             gateway_usage_loading: signal(false),
-            gateway_metrics: signal(Vec::new()),
+            gateway_metrics: signal(std::sync::Arc::new(Vec::new())),
             gateway_metrics_window: signal(crate::gateway::metrics::UsageWindow::Last24h),
             buf: stored(LogBuffer::new(LOG_CAP)),
             log_revision: stored(0),
