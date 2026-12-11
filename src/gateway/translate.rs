@@ -1,0 +1,1268 @@
+//! 协议转换：在下游请求格式与上游模型原生格式之间做最小必要映射。
+//!
+//! 目标不是覆盖所有字段，而是让混合协议路由组可用：同一个下游客户端
+//! （常见是 chat-completions）可以命中只支持 responses/messages 的成员。
+//! 同协议时不经过这里（直通）。
+
+use serde_json::{json, Value};
+
+/// 网关支持做转换的下游/上游协议对。
+pub fn can_translate(from: &str, to: &str) -> bool {
+    matches!(
+        (from, to),
+        ("chat-completions", "responses")
+            | ("responses", "chat-completions")
+            | ("chat-completions", "messages")
+            | ("messages", "chat-completions")
+    )
+}
+
+/// 为成员挑一个上游协议：优先原生直通，否则选第一个可转换目标。
+pub fn pick_upstream_protocol(
+    native_supports: impl Fn(&str) -> bool,
+    downstream: &str,
+    recommended: &str,
+    priority: &[String],
+) -> Option<String> {
+    if native_supports(downstream) {
+        return Some(downstream.to_string());
+    }
+    // 先看推荐/优先级里有没有原生支持且可转换的
+    let mut candidates: Vec<String> = Vec::new();
+    if !recommended.is_empty() {
+        candidates.push(recommended.to_string());
+    }
+    for p in priority {
+        if !candidates.iter().any(|x| x == p) {
+            candidates.push(p.clone());
+        }
+    }
+    for p in ["responses", "chat-completions", "messages"] {
+        if !candidates.iter().any(|x| x == p) {
+            candidates.push(p.to_string());
+        }
+    }
+    for p in candidates {
+        if native_supports(&p) && can_translate(downstream, &p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 把请求体从下游协议转换成上游协议。`model` 由调用方之后覆盖。
+pub fn translate_request(from: &str, to: &str, body: &Value) -> Result<Value, String> {
+    if from == to {
+        return Ok(body.clone());
+    }
+    match (from, to) {
+        ("chat-completions", "responses") => chat_to_responses(body),
+        ("responses", "chat-completions") => responses_to_chat(body),
+        ("chat-completions", "messages") => chat_to_messages(body),
+        ("messages", "chat-completions") => messages_to_chat(body),
+        _ => Err(format!("不支持的协议转换: {from} -> {to}")),
+    }
+}
+
+/// 把非流式 JSON 响应从上游协议转换回下游协议。
+pub fn translate_response_json(from: &str, to: &str, body: &Value) -> Result<Value, String> {
+    if from == to {
+        return Ok(body.clone());
+    }
+    match (from, to) {
+        ("responses", "chat-completions") => responses_resp_to_chat(body),
+        ("chat-completions", "responses") => chat_resp_to_responses(body),
+        ("messages", "chat-completions") => messages_resp_to_chat(body),
+        ("chat-completions", "messages") => chat_resp_to_messages(body),
+        _ => Err(format!("不支持的响应协议转换: {from} -> {to}")),
+    }
+}
+
+/// 把上游 SSE 数据块（可能包含多行/多个 data: 事件）转换为下游协议 SSE。
+/// 返回 (转换后的字节, 是否看到完成信号)。
+pub fn translate_sse_chunk(
+    from: &str,
+    to: &str,
+    buf: &mut SseState,
+    chunk: &[u8],
+) -> Vec<u8> {
+    if from == to {
+        return chunk.to_vec();
+    }
+    buf.push(chunk);
+    let mut out = Vec::new();
+    while let Some(event) = buf.next_event() {
+        let converted = translate_sse_event(from, to, buf, &event);
+        for line in converted {
+            out.extend_from_slice(line.as_bytes());
+            out.extend_from_slice(b"\n\n");
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+pub struct SseState {
+    buffer: String,
+    pub done: bool,
+    pub saw_role: bool,
+    pub id: String,
+    pub model: String,
+    pub created: u64,
+    pub next_tool_index: usize,
+    pub tool_call_indices: std::collections::BTreeMap<String, usize>,
+    // chat -> responses direction
+    pub resp_started: bool,
+    pub resp_msg_open: bool,
+    pub resp_text_open: bool,
+    pub resp_msg_id: String,
+    pub resp_text_buf: String,
+    pub resp_tool_calls: std::collections::BTreeMap<usize, (String, String, String)>, // idx -> (id,name,args)
+    pub resp_tool_open: std::collections::BTreeSet<usize>,
+}
+
+impl SseState {
+    pub fn push(&mut self, chunk: &[u8]) {
+        self.buffer.push_str(&String::from_utf8_lossy(chunk));
+    }
+
+    pub fn next_event(&mut self) -> Option<String> {
+        // SSE events separated by blank line
+        loop {
+            // normalize \r\n
+            if let Some(pos) = self.buffer.find("\n\n") {
+                let block = self.buffer[..pos].to_string();
+                self.buffer = self.buffer[pos + 2..].to_string();
+                let data = extract_sse_data(&block);
+                if let Some(d) = data {
+                    return Some(d);
+                }
+                // empty/only comments; continue
+                continue;
+            }
+            // also handle \r\n\r\n
+            if let Some(pos) = self.buffer.find("\r\n\r\n") {
+                let block = self.buffer[..pos].to_string();
+                self.buffer = self.buffer[pos + 4..].to_string();
+                let data = extract_sse_data(&block);
+                if let Some(d) = data {
+                    return Some(d);
+                }
+                continue;
+            }
+            return None;
+        }
+    }
+}
+
+fn extract_sse_data(block: &str) -> Option<String> {
+    let mut data_lines: Vec<String> = Vec::new();
+    for line in block.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(v) = line.strip_prefix("data:") {
+            let v = v.strip_prefix(' ').unwrap_or(v);
+            data_lines.push(v.to_string());
+        }
+        // ignore event:, id:, retry:, comments
+    }
+    if data_lines.is_empty() {
+        None
+    } else {
+        Some(data_lines.join("\n"))
+    }
+}
+
+fn sse_data(v: &Value) -> String {
+    format!("data: {}", v)
+}
+
+fn translate_sse_event(from: &str, to: &str, st: &mut SseState, data: &str) -> Vec<String> {
+    if data.trim() == "[DONE]" {
+        match (from, to) {
+            ("responses", "chat-completions") => { st.done = true; return vec!["data: [DONE]".to_string()]; }
+            ("chat-completions", "responses") => {
+                if st.done { return vec![]; }
+                st.done = true;
+                return chat_done_to_responses(st);
+            }
+            ("messages", "chat-completions") => { st.done = true; return vec!["data: [DONE]".to_string()]; }
+            _ => { st.done = true; return vec!["data: [DONE]".to_string()]; }
+        }
+    }
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        // passthrough unknown payload
+        return vec![format!("data: {}", data)];
+    };
+    match (from, to) {
+        ("responses", "chat-completions") => responses_event_to_chat(st, &v),
+        ("chat-completions", "responses") => chat_event_to_responses(st, &v),
+        ("messages", "chat-completions") => messages_event_to_chat(st, &v),
+        ("chat-completions", "messages") => vec![sse_data(&v)],
+        _ => vec![sse_data(&v)],
+    }
+}
+
+fn resp_event(name: &str, data: &Value) -> String {
+    format!("event: {name}\ndata: {}", data)
+}
+
+fn chat_event_to_responses(st: &mut SseState, v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(id) = v.get("id").and_then(|s| s.as_str()) { if !id.is_empty() { st.id = id.to_string(); } }
+    if let Some(m) = v.get("model").and_then(|s| s.as_str()) { if !m.is_empty() { st.model = m.to_string(); } }
+    if let Some(c) = v.get("created").and_then(|n| n.as_u64()) { if c > 0 { st.created = c; } }
+
+    if !st.resp_started {
+        st.resp_started = true;
+        let resp = json!({
+            "type":"response.created",
+            "response":{
+                "id": if st.id.is_empty() { format!("resp_{}", crate::log::now_ms()) } else { st.id.clone() },
+                "object":"response",
+                "created_at": if st.created == 0 { crate::log::now_ms()/1000 } else { st.created },
+                "model": st.model.clone(),
+                "status":"in_progress",
+                "output":[]
+            }
+        });
+        out.push(resp_event("response.created", &resp));
+    }
+
+    let choice = v.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first());
+    let Some(choice) = choice else { return out; };
+    let delta = choice.get("delta").cloned().unwrap_or_default();
+    let finish = choice.get("finish_reason").and_then(|s| s.as_str());
+
+    // text content
+    if let Some(text) = delta.get("content").and_then(|s| s.as_str()) {
+        if !text.is_empty() {
+            if !st.resp_msg_open {
+                st.resp_msg_open = true;
+                st.resp_msg_id = format!("msg_{}", crate::log::now_ms());
+                out.push(resp_event("response.output_item.added", &json!({
+                    "type":"response.output_item.added",
+                    "output_index":0,
+                    "item":{"type":"message","id":st.resp_msg_id.clone(),"role":"assistant","status":"in_progress","content":[]}
+                })));
+            }
+            if !st.resp_text_open {
+                st.resp_text_open = true;
+                out.push(resp_event("response.content_part.added", &json!({
+                    "type":"response.content_part.added",
+                    "output_index":0,
+                    "content_index":0,
+                    "part":{"type":"output_text","text":""}
+                })));
+            }
+            st.resp_text_buf.push_str(text);
+            out.push(resp_event("response.output_text.delta", &json!({
+                "type":"response.output_text.delta",
+                "output_index":0,
+                "content_index":0,
+                "delta":text
+            })));
+        }
+    }
+
+    // tool calls
+    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+        for tc in tcs {
+            let idx = tc.get("index").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+            let entry = st.resp_tool_calls.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+            if let Some(id) = tc.get("id").and_then(|s| s.as_str()) { if !id.is_empty() { entry.0 = id.to_string(); } }
+            if let Some(f) = tc.get("function") {
+                if let Some(name) = f.get("name").and_then(|s| s.as_str()) { if !name.is_empty() { entry.1 = name.to_string(); } }
+                if let Some(args) = f.get("arguments").and_then(|s| s.as_str()) { entry.2.push_str(args); }
+            }
+            if !st.resp_tool_open.contains(&idx) && !entry.0.is_empty() && !entry.1.is_empty() {
+                st.resp_tool_open.insert(idx);
+                out.push(resp_event("response.output_item.added", &json!({
+                    "type":"response.output_item.added",
+                    "output_index": (idx as i64) + 1,
+                    "item":{"type":"function_call","id":format!("fc_{}", entry.0),"call_id":entry.0.clone(),"name":entry.1.clone(),"arguments":"","status":"in_progress"}
+                })));
+            }
+            if let Some(args) = tc.get("function").and_then(|f| f.get("arguments")).and_then(|s| s.as_str()) {
+                if !args.is_empty() && !entry.0.is_empty() {
+                    out.push(resp_event("response.function_call_arguments.delta", &json!({
+                        "type":"response.function_call_arguments.delta",
+                        "output_index": (idx as i64) + 1,
+                        "call_id": entry.0.clone(),
+                        "delta": args
+                    })));
+                }
+            }
+        }
+    }
+
+    // finish
+    if let Some(_finish) = finish {
+        out.extend(chat_finish_to_responses(st, v, finish.unwrap_or("stop")));
+    }
+
+    out
+}
+
+fn chat_finish_to_responses(st: &mut SseState, v: &Value, finish: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if st.resp_text_open {
+        out.push(resp_event("response.output_text.done", &json!({
+            "type":"response.output_text.done","output_index":0,"content_index":0,"text":st.resp_text_buf.clone()
+        })));
+        out.push(resp_event("response.content_part.done", &json!({
+            "type":"response.content_part.done","output_index":0,"content_index":0,"part":{"type":"output_text","text":st.resp_text_buf.clone()}
+        })));
+        st.resp_text_open = false;
+    }
+    if st.resp_msg_open {
+        out.push(resp_event("response.output_item.done", &json!({
+            "type":"response.output_item.done","output_index":0,
+            "item":{"type":"message","id":st.resp_msg_id.clone(),"role":"assistant","status":"completed","content":[{"type":"output_text","text":st.resp_text_buf.clone()}]}
+        })));
+        st.resp_msg_open = false;
+    }
+    // finalize tool calls
+    let mut tool_indices: Vec<usize> = st.resp_tool_calls.keys().cloned().collect();
+    tool_indices.sort();
+    for idx in tool_indices {
+        if let Some((id,name,args)) = st.resp_tool_calls.get(&idx).cloned() {
+            out.push(resp_event("response.function_call_arguments.done", &json!({
+                "type":"response.function_call_arguments.done","output_index": (idx as i64)+1,"call_id":id.clone(),"arguments":args.clone()
+            })));
+            out.push(resp_event("response.output_item.done", &json!({
+                "type":"response.output_item.done","output_index": (idx as i64)+1,
+                "item":{"type":"function_call","id":format!("fc_{}", id),"call_id":id,"name":name,"arguments":args,"status":"completed"}
+            })));
+        }
+    }
+
+    let status = match finish { "length" => "incomplete", _ => "completed" };
+    let usage = v.get("usage").cloned();
+    let mut resp = json!({
+        "type":"response.completed",
+        "response":{
+            "id": if st.id.is_empty() { format!("resp_{}", crate::log::now_ms()) } else { st.id.clone() },
+            "object":"response",
+            "created_at": if st.created == 0 { crate::log::now_ms()/1000 } else { st.created },
+            "model": st.model.clone(),
+            "status": status,
+            "output":[]
+        }
+    });
+    if let Some(u) = usage {
+        resp["response"]["usage"] = json!({
+            "input_tokens": u.get("prompt_tokens").cloned().unwrap_or(json!(0)),
+            "output_tokens": u.get("completion_tokens").cloned().unwrap_or(json!(0)),
+            "total_tokens": u.get("total_tokens").cloned().unwrap_or(json!(0))
+        });
+    }
+    out.push(resp_event("response.completed", &resp));
+    st.done = true;
+    out.push("data: [DONE]".to_string());
+    out
+}
+
+fn chat_done_to_responses(st: &mut SseState) -> Vec<String> {
+    if st.done {
+        return vec!["data: [DONE]".to_string()];
+    }
+    // upstream ended without explicit finish_reason; close gracefully
+    chat_finish_to_responses(st, &json!({}), "stop")
+}
+
+fn responses_event_to_chat(st: &mut SseState, v: &Value) -> Vec<String> {
+    let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    match typ {
+        "response.created" => {
+            if let Some(r) = v.get("response") {
+                if let Some(id) = r.get("id").and_then(|s| s.as_str()) { st.id = id.to_string(); }
+                if let Some(m) = r.get("model").and_then(|s| s.as_str()) { st.model = m.to_string(); }
+                if let Some(c) = r.get("created_at").and_then(|n| n.as_u64()) { st.created = c; }
+            }
+            let chunk = json!({
+                "id": if st.id.is_empty() { json!(format!("chatcmpl_{}", crate::log::now_ms())) } else { json!(st.id.clone()) },
+                "object": "chat.completion.chunk",
+                "created": if st.created == 0 { crate::log::now_ms()/1000 } else { st.created },
+                "model": st.model.clone(),
+                "choices": [{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]
+            });
+            st.saw_role = true;
+            vec![sse_data(&chunk)]
+        }
+        "response.output_text.delta" => {
+            let delta = v.get("delta").and_then(|d| d.as_str()).unwrap_or("");
+            if delta.is_empty() { return vec![]; }
+            let chunk = json!({
+                "id": if st.id.is_empty() { json!("chatcmpl") } else { json!(st.id.clone()) },
+                "object": "chat.completion.chunk",
+                "created": if st.created == 0 { crate::log::now_ms()/1000 } else { st.created },
+                "model": st.model.clone(),
+                "choices": [{"index":0,"delta":{"content": delta},"finish_reason":null}]
+            });
+            vec![sse_data(&chunk)]
+        }
+        "response.output_item.added" => {
+            let item = v.get("item").cloned().unwrap_or_default();
+            if item.get("type").and_then(|t| t.as_str()) == Some("function_call") {
+                let call_id = item.get("call_id").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                let name = item.get("name").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                let idx = st.next_tool_index;
+                st.next_tool_index += 1;
+                st.tool_call_indices.insert(call_id.clone(), idx);
+                let chunk = json!({
+                    "id": if st.id.is_empty() { json!("chatcmpl") } else { json!(st.id.clone()) },
+                    "object":"chat.completion.chunk",
+                    "created": if st.created == 0 { crate::log::now_ms()/1000 } else { st.created },
+                    "model": st.model.clone(),
+                    "choices":[{"index":0,"delta":{"tool_calls":[{"index":idx,"id":call_id,"type":"function","function":{"name":name,"arguments":""}}]},"finish_reason":null}]
+                });
+                return vec![sse_data(&chunk)];
+            }
+            vec![]
+        }
+        "response.function_call_arguments.delta" => {
+            let delta = v.get("delta").and_then(|d| d.as_str()).unwrap_or("");
+            let call_id = v.get("call_id").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            let idx = st.tool_call_indices.get(&call_id).copied().unwrap_or(0);
+            let chunk = json!({
+                "id": if st.id.is_empty() { json!("chatcmpl") } else { json!(st.id.clone()) },
+                "object":"chat.completion.chunk",
+                "created": if st.created == 0 { crate::log::now_ms()/1000 } else { st.created },
+                "model": st.model.clone(),
+                "choices":[{"index":0,"delta":{"tool_calls":[{"index":idx,"function":{"arguments":delta}}]},"finish_reason":null}]
+            });
+            vec![sse_data(&chunk)]
+        }
+        "response.completed" => {
+            let resp = v.get("response").cloned().unwrap_or_default();
+            let has_tool = resp.get("output").and_then(|o| o.as_array()).map(|a| a.iter().any(|i| i.get("type").and_then(|t| t.as_str()) == Some("function_call"))).unwrap_or(false);
+            let finish = if has_tool { "tool_calls" } else { "stop" };
+            let usage = resp.get("usage").cloned();
+            let mut chunk = json!({
+                "id": if st.id.is_empty() { resp.get("id").cloned().unwrap_or(json!("chatcmpl")) } else { json!(st.id.clone()) },
+                "object":"chat.completion.chunk",
+                "created": if st.created == 0 { crate::log::now_ms()/1000 } else { st.created },
+                "model": resp.get("model").cloned().unwrap_or(json!(st.model.clone())),
+                "choices":[{"index":0,"delta":{},"finish_reason":finish}]
+            });
+            if let Some(u) = usage {
+                chunk["usage"] = json!({
+                    "prompt_tokens": u.get("input_tokens").cloned().unwrap_or(json!(0)),
+                    "completion_tokens": u.get("output_tokens").cloned().unwrap_or(json!(0)),
+                    "total_tokens": u.get("total_tokens").cloned().unwrap_or(json!(0)),
+                });
+            }
+            st.done = true;
+            vec![sse_data(&chunk), "data: [DONE]".to_string()]
+        }
+        "response.failed" | "error" => {
+            let msg = v.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str())
+                .or_else(|| v.get("response").and_then(|r| r.get("error")).and_then(|e| e.get("message")).and_then(|m| m.as_str()))
+                .unwrap_or("upstream error");
+            let chunk = json!({
+                "id": if st.id.is_empty() { json!("chatcmpl") } else { json!(st.id.clone()) },
+                "object":"chat.completion.chunk",
+                "created": if st.created == 0 { crate::log::now_ms()/1000 } else { st.created },
+                "model": st.model.clone(),
+                "choices":[{"index":0,"delta":{"content": format!("\n[error] {msg}")},"finish_reason":"stop"}]
+            });
+            st.done = true;
+            vec![sse_data(&chunk), "data: [DONE]".to_string()]
+        }
+        _ => vec![],
+    }
+}
+
+fn messages_event_to_chat(st: &mut SseState, v: &Value) -> Vec<String> {
+    let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    match typ {
+        "message_start" => {
+            if let Some(m) = v.get("message") {
+                if let Some(id) = m.get("id").and_then(|s| s.as_str()) { st.id = id.to_string(); }
+                if let Some(model) = m.get("model").and_then(|s| s.as_str()) { st.model = model.to_string(); }
+            }
+            let chunk = json!({"id":st.id.clone(),"object":"chat.completion.chunk","created":crate::log::now_ms()/1000,"model":st.model.clone(),"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]});
+            st.saw_role = true;
+            vec![sse_data(&chunk)]
+        }
+        "content_block_start" => {
+            if let Some(cb) = v.get("content_block") {
+                if cb.get("type").and_then(|t| t.as_str()) == Some("tool_use") {
+                    let idx = st.next_tool_index; st.next_tool_index += 1;
+                    let id = cb.get("id").and_then(|s| s.as_str()).unwrap_or("").to_string();
+                    st.tool_call_indices.insert(id.clone(), idx);
+                    let chunk = json!({"id":st.id.clone(),"object":"chat.completion.chunk","created":crate::log::now_ms()/1000,"model":st.model.clone(),"choices":[{"index":0,"delta":{"tool_calls":[{"index":idx,"id":id,"type":"function","function":{"name":cb.get("name").and_then(|s|s.as_str()).unwrap_or(""),"arguments":""}}]},"finish_reason":null}]});
+                    return vec![sse_data(&chunk)];
+                }
+            }
+            vec![]
+        }
+        "content_block_delta" => {
+            if let Some(d) = v.get("delta") {
+                match d.get("type").and_then(|t| t.as_str()) {
+                    Some("text_delta") => {
+                        let t = d.get("text").and_then(|s| s.as_str()).unwrap_or("");
+                        let chunk = json!({"id":st.id.clone(),"object":"chat.completion.chunk","created":crate::log::now_ms()/1000,"model":st.model.clone(),"choices":[{"index":0,"delta":{"content":t},"finish_reason":null}]});
+                        return vec![sse_data(&chunk)];
+                    }
+                    Some("input_json_delta") => {
+                        let t = d.get("partial_json").and_then(|s| s.as_str()).unwrap_or("");
+                        let idx = st.next_tool_index.saturating_sub(1);
+                        let chunk = json!({"id":st.id.clone(),"object":"chat.completion.chunk","created":crate::log::now_ms()/1000,"model":st.model.clone(),"choices":[{"index":0,"delta":{"tool_calls":[{"index":idx,"function":{"arguments":t}}]},"finish_reason":null}]});
+                        return vec![sse_data(&chunk)];
+                    }
+                    _ => {}
+                }
+            }
+            vec![]
+        }
+        "message_delta" => {
+            let stop = v.get("delta").and_then(|d| d.get("stop_reason")).and_then(|s| s.as_str());
+            let finish = match stop { Some("end_turn")|Some("stop_sequence") => "stop", Some("max_tokens")=>"length", Some("tool_use")=>"tool_calls", _=>"stop" };
+            let mut chunk = json!({"id":st.id.clone(),"object":"chat.completion.chunk","created":crate::log::now_ms()/1000,"model":st.model.clone(),"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+            if let Some(u) = v.get("usage") { chunk["usage"] = json!({"prompt_tokens":0,"completion_tokens":u.get("output_tokens").cloned().unwrap_or(json!(0)),"total_tokens":u.get("output_tokens").cloned().unwrap_or(json!(0))}); }
+            vec![sse_data(&chunk)]
+        }
+        "message_stop" => { st.done = true; vec!["data: [DONE]".to_string()] }
+        _ => vec![]
+    }
+}
+
+
+fn chat_to_responses(body: &Value) -> Result<Value, String> {
+    let mut out = serde_json::Map::new();
+    if let Some(m) = body.get("model") {
+        out.insert("model".into(), m.clone());
+    }
+    if let Some(s) = body.get("stream") {
+        out.insert("stream".into(), s.clone());
+    }
+    if let Some(v) = body.get("temperature") {
+        out.insert("temperature".into(), v.clone());
+    }
+    if let Some(v) = body.get("top_p") {
+        out.insert("top_p".into(), v.clone());
+    }
+    if let Some(v) = body.get("max_output_tokens") {
+        out.insert("max_output_tokens".into(), v.clone());
+    } else if let Some(v) = body.get("max_completion_tokens") {
+        out.insert("max_output_tokens".into(), v.clone());
+    } else if let Some(v) = body.get("max_tokens") {
+        out.insert("max_output_tokens".into(), v.clone());
+    }
+    if let Some(v) = body.get("user") {
+        out.insert("user".into(), v.clone());
+    }
+    if let Some(v) = body.get("metadata") {
+        out.insert("metadata".into(), v.clone());
+    }
+
+    let mut instructions: Vec<String> = Vec::new();
+    let mut input: Vec<Value> = Vec::new();
+
+    if let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) {
+        for msg in msgs {
+            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+            match role {
+                "system" | "developer" => {
+                    if let Some(text) = extract_text(msg.get("content")) {
+                        if !text.is_empty() {
+                            instructions.push(text);
+                        }
+                    }
+                }
+                "user" => {
+                    input.push(json!({
+                        "role": "user",
+                        "content": chat_content_to_responses_input(msg.get("content"), "input_text")
+                    }));
+                }
+                "assistant" => {
+                    // assistant text
+                    let text = extract_text(msg.get("content"));
+                    let mut content_parts: Vec<Value> = Vec::new();
+                    if let Some(t) = text {
+                        if !t.is_empty() {
+                            content_parts.push(json!({"type":"output_text","text": t}));
+                        }
+                    }
+                    // keep refusal/content structure simple; if there were tool calls, emit them as function_call items
+                    if let Some(tool_calls) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                        if !content_parts.is_empty() {
+                            input.push(json!({"role":"assistant","content":content_parts}));
+                            content_parts = Vec::new();
+                        } else if msg.get("content").is_some() && tool_calls.is_empty() {
+                            input.push(json!({"role":"assistant","content":[{"type":"output_text","text":""}]}));
+                        }
+                        for tc in tool_calls {
+                            if tc.get("type").and_then(|t| t.as_str()) == Some("function") || tc.get("function").is_some() {
+                                let f = tc.get("function").cloned().unwrap_or_else(|| json!({}));
+                                let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                                let args = f.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
+                                let call_id = tc.get("id").and_then(|i| i.as_str()).unwrap_or("");
+                                input.push(json!({
+                                    "type": "function_call",
+                                    "call_id": call_id,
+                                    "name": name,
+                                    "arguments": args,
+                                }));
+                            }
+                        }
+                    } else {
+                        if content_parts.is_empty() {
+                            content_parts.push(json!({"type":"output_text","text": extract_text(msg.get("content")).unwrap_or_default()}));
+                        }
+                        input.push(json!({"role":"assistant","content":content_parts}));
+                    }
+                }
+                "tool" => {
+                    let call_id = msg
+                        .get("tool_call_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let output = extract_text(msg.get("content")).unwrap_or_else(|| {
+                        msg.get("content").map(|v| v.to_string()).unwrap_or_default()
+                    });
+                    input.push(json!({
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": output,
+                    }));
+                }
+                _ => {
+                    // unknown role: pass as user text best-effort
+                    input.push(json!({
+                        "role": "user",
+                        "content": [{"type":"input_text","text": extract_text(msg.get("content")).unwrap_or_default()}]
+                    }));
+                }
+            }
+        }
+    } else if let Some(prompt) = body.get("prompt").and_then(|p| p.as_str()) {
+        input.push(json!({"role":"user","content":[{"type":"input_text","text": prompt}]}));
+    }
+
+    if !instructions.is_empty() {
+        out.insert("instructions".into(), Value::String(instructions.join("\n\n")));
+    }
+    out.insert("input".into(), Value::Array(input));
+
+    // tools
+    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
+        let mut out_tools: Vec<Value> = Vec::new();
+        for t in tools {
+            if t.get("type").and_then(|v| v.as_str()) == Some("function") {
+                if let Some(f) = t.get("function") {
+                    let mut item = serde_json::Map::new();
+                    item.insert("type".into(), json!("function"));
+                    if let Some(n) = f.get("name") { item.insert("name".into(), n.clone()); }
+                    if let Some(d) = f.get("description") { item.insert("description".into(), d.clone()); }
+                    if let Some(p) = f.get("parameters") { item.insert("parameters".into(), p.clone()); }
+                    if let Some(s) = f.get("strict") { item.insert("strict".into(), s.clone()); }
+                    out_tools.push(Value::Object(item));
+                    continue;
+                }
+            }
+            // already responses-shaped or unknown: pass through
+            out_tools.push(t.clone());
+        }
+        if !out_tools.is_empty() {
+            out.insert("tools".into(), Value::Array(out_tools));
+        }
+    }
+    if let Some(tc) = body.get("tool_choice") {
+        out.insert("tool_choice".into(), tc.clone());
+    }
+    if let Some(v) = body.get("parallel_tool_calls") {
+        out.insert("parallel_tool_calls".into(), v.clone());
+    }
+    // reasoning: map common chat field to responses reasoning.effort if present
+    if let Some(effort) = body.get("reasoning_effort") {
+        out.insert("reasoning".into(), json!({"effort": effort}));
+    }
+
+    Ok(Value::Object(out))
+}
+
+fn responses_to_chat(body: &Value) -> Result<Value, String> {
+    let mut out = serde_json::Map::new();
+    if let Some(m) = body.get("model") { out.insert("model".into(), m.clone()); }
+    if let Some(s) = body.get("stream") { out.insert("stream".into(), s.clone()); }
+    if let Some(v) = body.get("temperature") { out.insert("temperature".into(), v.clone()); }
+    if let Some(v) = body.get("top_p") { out.insert("top_p".into(), v.clone()); }
+    if let Some(v) = body.get("max_output_tokens") { out.insert("max_completion_tokens".into(), v.clone()); }
+    if let Some(v) = body.get("user") { out.insert("user".into(), v.clone()); }
+
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(inst) = body.get("instructions").and_then(|v| v.as_str()) {
+        if !inst.is_empty() {
+            messages.push(json!({"role":"system","content": inst}));
+        }
+    }
+
+    match body.get("input") {
+        Some(Value::String(s)) => messages.push(json!({"role":"user","content": s})),
+        Some(Value::Array(items)) => {
+            for item in items {
+                let typ = item.get("type").and_then(|t| t.as_str());
+                match typ {
+                    Some("function_call") => {
+                        let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                        messages.push(json!({
+                            "role":"assistant",
+                            "content": null,
+                            "tool_calls":[{
+                                "id": call_id,
+                                "type":"function",
+                                "function":{"name": name, "arguments": args}
+                            }]
+                        }));
+                    }
+                    Some("function_call_output") => {
+                        let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let output = item.get("output").and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| item.get("output").map(|v| v.to_string()).unwrap_or_default());
+                        messages.push(json!({"role":"tool","tool_call_id": call_id, "content": output}));
+                    }
+                    _ => {
+                        let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                        let content = responses_content_to_chat(item.get("content"));
+                        match role {
+                            "system" | "developer" => messages.push(json!({"role":"system","content": content})),
+                            "assistant" => messages.push(json!({"role":"assistant","content": content})),
+                            _ => messages.push(json!({"role":"user","content": content})),
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out.insert("messages".into(), Value::Array(messages));
+
+    // tools
+    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
+        let mut out_tools: Vec<Value> = Vec::new();
+        for t in tools {
+            let typ = t.get("type").and_then(|v| v.as_str());
+            if typ == Some("function") {
+                if t.get("function").is_some() {
+                    out_tools.push(t.clone());
+                } else {
+                    out_tools.push(json!({
+                        "type":"function",
+                        "function":{
+                            "name": t.get("name").cloned().unwrap_or(json!("")),
+                            "description": t.get("description").cloned().unwrap_or(json!("")),
+                            "parameters": t.get("parameters").cloned().unwrap_or(json!({"type":"object","properties":{}})),
+                        }
+                    }));
+                }
+            } else {
+                out_tools.push(t.clone());
+            }
+        }
+        if !out_tools.is_empty() { out.insert("tools".into(), Value::Array(out_tools)); }
+    }
+    if let Some(tc) = body.get("tool_choice") { out.insert("tool_choice".into(), tc.clone()); }
+    if let Some(v) = body.get("parallel_tool_calls") { out.insert("parallel_tool_calls".into(), v.clone()); }
+    if let Some(r) = body.get("reasoning").and_then(|r| r.get("effort")) {
+        out.insert("reasoning_effort".into(), r.clone());
+    }
+    Ok(Value::Object(out))
+}
+
+fn extract_text(content: Option<&Value>) -> Option<String> {
+    match content {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(s) = p.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(s);
+                } else if let Some(s) = p.get("content").and_then(|v| v.as_str()) {
+                    out.push_str(s);
+                } else if let Some(s) = p.as_str() {
+                    out.push_str(s);
+                }
+            }
+            Some(out)
+        }
+        Some(v) => Some(v.to_string()),
+    }
+}
+
+fn chat_content_to_responses_input(content: Option<&Value>, text_type: &str) -> Value {
+    match content {
+        None | Some(Value::Null) => json!([{"type": text_type, "text": ""}]),
+        Some(Value::String(s)) => json!([{"type": text_type, "text": s}]),
+        Some(Value::Array(parts)) => {
+            let mut out = Vec::new();
+            for p in parts {
+                let typ = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                match typ {
+                    "text" | "input_text" | "output_text" => {
+                        let text = p.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        out.push(json!({"type": text_type, "text": text}));
+                    }
+                    "image_url" => {
+                        let url = p.get("image_url").and_then(|u| u.get("url")).and_then(|v| v.as_str())
+                            .or_else(|| p.get("image_url").and_then(|v| v.as_str()))
+                            .unwrap_or("");
+                        out.push(json!({"type":"input_image","image_url": url}));
+                    }
+                    "input_image" => out.push(p.clone()),
+                    _ => {
+                        if let Some(text) = p.get("text").and_then(|v| v.as_str()) {
+                            out.push(json!({"type": text_type, "text": text}));
+                        } else {
+                            out.push(p.clone());
+                        }
+                    }
+                }
+            }
+            if out.is_empty() { json!([{"type": text_type, "text": ""}]) } else { Value::Array(out) }
+        }
+        Some(v) => json!([{"type": text_type, "text": v.to_string()}]),
+    }
+}
+
+fn responses_content_to_chat(content: Option<&Value>) -> Value {
+    match content {
+        None | Some(Value::Null) => Value::String(String::new()),
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(Value::Array(parts)) => {
+            let mut texts: Vec<String> = Vec::new();
+            let mut has_non_text = false;
+            let mut out_parts: Vec<Value> = Vec::new();
+            for p in parts {
+                let typ = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                match typ {
+                    "input_text" | "output_text" | "text" => {
+                        let t = p.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        texts.push(t.clone());
+                        out_parts.push(json!({"type":"text","text": t}));
+                    }
+                    "input_image" => {
+                        has_non_text = true;
+                        let url = p.get("image_url").and_then(|v| v.as_str()).unwrap_or("");
+                        out_parts.push(json!({"type":"image_url","image_url":{"url": url}}));
+                    }
+                    _ => {
+                        has_non_text = true;
+                        out_parts.push(p.clone());
+                    }
+                }
+            }
+            if !has_non_text {
+                Value::String(texts.join(""))
+            } else {
+                Value::Array(out_parts)
+            }
+        }
+        Some(v) => v.clone(),
+    }
+}
+
+fn responses_resp_to_chat(body: &Value) -> Result<Value, String> {
+    let mut text = String::new();
+    let mut tool_calls: Vec<Value> = Vec::new();
+    if let Some(output) = body.get("output").and_then(|v| v.as_array()) {
+        for item in output {
+            match item.get("type").and_then(|t| t.as_str()) {
+                Some("message") => {
+                    if let Some(content) = item.get("content").and_then(|c| c.as_array()) {
+                        for c in content {
+                            if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
+                                text.push_str(t);
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+                    tool_calls.push(json!({
+                        "id": call_id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args}
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    if text.is_empty() {
+        if let Some(t) = body.get("output_text").and_then(|v| v.as_str()) {
+            text = t.to_string();
+        }
+    }
+    let finish_reason = match body.get("status").and_then(|s| s.as_str()) {
+        Some("completed") => if tool_calls.is_empty() { "stop" } else { "tool_calls" },
+        Some("incomplete") => "length",
+        Some("failed") => "stop",
+        _ => if tool_calls.is_empty() { "stop" } else { "tool_calls" },
+    };
+    let mut message = json!({"role":"assistant","content": text});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = Value::Array(tool_calls);
+    }
+    let mut out = json!({
+        "id": body.get("id").cloned().unwrap_or_else(|| json!(format!("chatcmpl_{}", crate::log::now_ms()))),
+        "object": "chat.completion",
+        "created": body.get("created_at").cloned().unwrap_or_else(|| json!(crate::log::now_ms() / 1000)),
+        "model": body.get("model").cloned().unwrap_or_else(|| json!("")),
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish_reason
+        }]
+    });
+    if let Some(u) = body.get("usage") {
+        out["usage"] = json!({
+            "prompt_tokens": u.get("input_tokens").cloned().unwrap_or(json!(0)),
+            "completion_tokens": u.get("output_tokens").cloned().unwrap_or(json!(0)),
+            "total_tokens": u.get("total_tokens").cloned().unwrap_or(json!((u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)) + (u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0)))),
+        });
+    }
+    Ok(out)
+}
+
+fn chat_resp_to_responses(body: &Value) -> Result<Value, String> {
+    let choice = body.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first());
+    let msg = choice.and_then(|c| c.get("message")).cloned().unwrap_or_else(|| json!({}));
+    let text = extract_text(msg.get("content")).unwrap_or_default();
+    let mut output: Vec<Value> = Vec::new();
+    if !text.is_empty() || msg.get("tool_calls").is_none() {
+        output.push(json!({
+            "type":"message",
+            "role":"assistant",
+            "content":[{"type":"output_text","text": text}]
+        }));
+    }
+    if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+        for tc in tcs {
+            let f = tc.get("function").cloned().unwrap_or_default();
+            output.push(json!({
+                "type":"function_call",
+                "call_id": tc.get("id").cloned().unwrap_or(json!("")),
+                "name": f.get("name").cloned().unwrap_or(json!("")),
+                "arguments": f.get("arguments").cloned().unwrap_or(json!("{}"))
+            }));
+        }
+    }
+    let mut out = json!({
+        "id": body.get("id").cloned().unwrap_or_else(|| json!(format!("resp_{}", crate::log::now_ms()))),
+        "object": "response",
+        "created_at": body.get("created").cloned().unwrap_or_else(|| json!(crate::log::now_ms() / 1000)),
+        "model": body.get("model").cloned().unwrap_or_else(|| json!("")),
+        "status": "completed",
+        "output": output,
+    });
+    if let Some(u) = body.get("usage") {
+        out["usage"] = json!({
+            "input_tokens": u.get("prompt_tokens").cloned().unwrap_or(json!(0)),
+            "output_tokens": u.get("completion_tokens").cloned().unwrap_or(json!(0)),
+            "total_tokens": u.get("total_tokens").cloned().unwrap_or(json!(0)),
+        });
+    }
+    Ok(out)
+}
+
+// --- messages (Anthropic) minimal mappings ---
+
+fn chat_to_messages(body: &Value) -> Result<Value, String> {
+    let mut out = serde_json::Map::new();
+    if let Some(m) = body.get("model") { out.insert("model".into(), m.clone()); }
+    if let Some(s) = body.get("stream") { out.insert("stream".into(), s.clone()); }
+    let max_tokens = body.get("max_tokens")
+        .or_else(|| body.get("max_completion_tokens"))
+        .cloned()
+        .unwrap_or(json!(4096));
+    out.insert("max_tokens".into(), max_tokens);
+    if let Some(v) = body.get("temperature") { out.insert("temperature".into(), v.clone()); }
+    if let Some(v) = body.get("top_p") { out.insert("top_p".into(), v.clone()); }
+
+    let mut system: Vec<String> = Vec::new();
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) {
+        for msg in msgs {
+            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+            match role {
+                "system" | "developer" => {
+                    if let Some(t) = extract_text(msg.get("content")) { if !t.is_empty() { system.push(t); } }
+                }
+                "user" => messages.push(json!({"role":"user","content": extract_text(msg.get("content")).unwrap_or_default()})),
+                "assistant" => {
+                    let mut content: Vec<Value> = Vec::new();
+                    if let Some(t) = extract_text(msg.get("content")) { if !t.is_empty() { content.push(json!({"type":"text","text": t})); } }
+                    if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                        for tc in tcs {
+                            let f = tc.get("function").cloned().unwrap_or_default();
+                            let args = f.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
+                            let input = serde_json::from_str::<Value>(args).unwrap_or(json!({}));
+                            content.push(json!({"type":"tool_use","id": tc.get("id").cloned().unwrap_or(json!("")),"name": f.get("name").cloned().unwrap_or(json!("")), "input": input}));
+                        }
+                    }
+                    if content.is_empty() { content.push(json!({"type":"text","text":""})); }
+                    messages.push(json!({"role":"assistant","content": content}));
+                }
+                "tool" => {
+                    messages.push(json!({"role":"user","content":[{"type":"tool_result","tool_use_id": msg.get("tool_call_id").cloned().unwrap_or(json!("")), "content": extract_text(msg.get("content")).unwrap_or_default()}]}));
+                }
+                _ => messages.push(json!({"role":"user","content": extract_text(msg.get("content")).unwrap_or_default()})),
+            }
+        }
+    }
+    if !system.is_empty() { out.insert("system".into(), json!(system.join("\n\n"))); }
+    out.insert("messages".into(), Value::Array(messages));
+
+    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
+        let mut out_tools = Vec::new();
+        for t in tools {
+            if t.get("type").and_then(|v| v.as_str()) == Some("function") {
+                let f = t.get("function").cloned().unwrap_or_default();
+                out_tools.push(json!({
+                    "name": f.get("name").cloned().unwrap_or(json!("")),
+                    "description": f.get("description").cloned().unwrap_or(json!("")),
+                    "input_schema": f.get("parameters").cloned().unwrap_or(json!({"type":"object","properties":{}})),
+                }));
+            } else {
+                out_tools.push(t.clone());
+            }
+        }
+        if !out_tools.is_empty() { out.insert("tools".into(), Value::Array(out_tools)); }
+    }
+    Ok(Value::Object(out))
+}
+
+fn messages_to_chat(body: &Value) -> Result<Value, String> {
+    let mut out = serde_json::Map::new();
+    if let Some(m) = body.get("model") { out.insert("model".into(), m.clone()); }
+    if let Some(s) = body.get("stream") { out.insert("stream".into(), s.clone()); }
+    if let Some(v) = body.get("temperature") { out.insert("temperature".into(), v.clone()); }
+    if let Some(v) = body.get("top_p") { out.insert("top_p".into(), v.clone()); }
+    if let Some(v) = body.get("max_tokens") { out.insert("max_completion_tokens".into(), v.clone()); }
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(sys) = body.get("system") {
+        if let Some(s) = sys.as_str() { messages.push(json!({"role":"system","content": s})); }
+        else if let Some(arr) = sys.as_array() {
+            let text = arr.iter().filter_map(|p| p.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("");
+            if !text.is_empty() { messages.push(json!({"role":"system","content": text})); }
+        }
+    }
+    if let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) {
+        for msg in msgs {
+            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+            match role {
+                "user" => {
+                    // tool_result blocks become tool messages
+                    if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+                        let mut text_parts = Vec::new();
+                        let mut saw_tool_result = false;
+                        for p in arr {
+                            match p.get("type").and_then(|t| t.as_str()) {
+                                Some("tool_result") => {
+                                    saw_tool_result = true;
+                                    messages.push(json!({"role":"tool","tool_call_id": p.get("tool_use_id").cloned().unwrap_or(json!("")), "content": p.get("content").and_then(|c| c.as_str()).map(|s| s.to_string()).unwrap_or_else(|| p.get("content").map(|v| v.to_string()).unwrap_or_default())}));
+                                }
+                                Some("text") => text_parts.push(p.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string()),
+                                _ => {}
+                            }
+                        }
+                        if !saw_tool_result {
+                            messages.push(json!({"role":"user","content": text_parts.join("")}));
+                        } else if !text_parts.is_empty() {
+                            messages.push(json!({"role":"user","content": text_parts.join("")}));
+                        }
+                    } else {
+                        messages.push(json!({"role":"user","content": extract_text(msg.get("content")).unwrap_or_default()}));
+                    }
+                }
+                "assistant" => {
+                    let mut text = String::new();
+                    let mut tool_calls = Vec::new();
+                    if let Some(arr) = msg.get("content").and_then(|c| c.as_array()) {
+                        for p in arr {
+                            match p.get("type").and_then(|t| t.as_str()) {
+                                Some("text") => text.push_str(p.get("text").and_then(|t| t.as_str()).unwrap_or("")),
+                                Some("tool_use") => {
+                                    let input = p.get("input").cloned().unwrap_or(json!({}));
+                                    tool_calls.push(json!({"id": p.get("id").cloned().unwrap_or(json!("")), "type":"function", "function":{"name": p.get("name").cloned().unwrap_or(json!("")), "arguments": serde_json::to_string(&input).unwrap_or_else(|_| "{}".into())}}));
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        text = extract_text(msg.get("content")).unwrap_or_default();
+                    }
+                    let mut m = json!({"role":"assistant","content": text});
+                    if !tool_calls.is_empty() { m["tool_calls"] = Value::Array(tool_calls); }
+                    messages.push(m);
+                }
+                _ => messages.push(json!({"role": role, "content": extract_text(msg.get("content")).unwrap_or_default()})),
+            }
+        }
+    }
+    out.insert("messages".into(), Value::Array(messages));
+    if let Some(tools) = body.get("tools").and_then(|v| v.as_array()) {
+        let mut out_tools = Vec::new();
+        for t in tools {
+            out_tools.push(json!({"type":"function","function":{"name": t.get("name").cloned().unwrap_or(json!("")), "description": t.get("description").cloned().unwrap_or(json!("")), "parameters": t.get("input_schema").cloned().unwrap_or(json!({"type":"object","properties":{}}))}}));
+        }
+        if !out_tools.is_empty() { out.insert("tools".into(), Value::Array(out_tools)); }
+    }
+    Ok(Value::Object(out))
+}
+
+fn messages_resp_to_chat(body: &Value) -> Result<Value, String> {
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    if let Some(content) = body.get("content").and_then(|c| c.as_array()) {
+        for p in content {
+            match p.get("type").and_then(|t| t.as_str()) {
+                Some("text") => text.push_str(p.get("text").and_then(|v| v.as_str()).unwrap_or("")),
+                Some("tool_use") => {
+                    let input = p.get("input").cloned().unwrap_or(json!({}));
+                    tool_calls.push(json!({"id": p.get("id").cloned().unwrap_or(json!("")), "type":"function", "function":{"name": p.get("name").cloned().unwrap_or(json!("")), "arguments": serde_json::to_string(&input).unwrap_or_else(|_| "{}".into())}}));
+                }
+                _ => {}
+            }
+        }
+    }
+    let stop = match body.get("stop_reason").and_then(|s| s.as_str()) {
+        Some("end_turn") | Some("stop_sequence") => "stop",
+        Some("max_tokens") => "length",
+        Some("tool_use") => "tool_calls",
+        _ => if tool_calls.is_empty() { "stop" } else { "tool_calls" },
+    };
+    let mut message = json!({"role":"assistant","content": text});
+    if !tool_calls.is_empty() { message["tool_calls"] = Value::Array(tool_calls); }
+    let mut out = json!({
+        "id": body.get("id").cloned().unwrap_or_else(|| json!(format!("chatcmpl_{}", crate::log::now_ms()))),
+        "object": "chat.completion",
+        "created": crate::log::now_ms() / 1000,
+        "model": body.get("model").cloned().unwrap_or(json!("")),
+        "choices":[{"index":0,"message": message, "finish_reason": stop}]
+    });
+    if let Some(u) = body.get("usage") {
+        out["usage"] = json!({
+            "prompt_tokens": u.get("input_tokens").cloned().unwrap_or(json!(0)),
+            "completion_tokens": u.get("output_tokens").cloned().unwrap_or(json!(0)),
+            "total_tokens": (u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) + u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0))
+        });
+    }
+    Ok(out)
+}
+
+fn chat_resp_to_messages(body: &Value) -> Result<Value, String> {
+    let choice = body.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first());
+    let msg = choice.and_then(|c| c.get("message")).cloned().unwrap_or(json!({}));
+    let mut content = Vec::new();
+    if let Some(t) = extract_text(msg.get("content")) { if !t.is_empty() { content.push(json!({"type":"text","text": t})); } }
+    if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+        for tc in tcs {
+            let f = tc.get("function").cloned().unwrap_or_default();
+            let input = f.get("arguments").and_then(|a| a.as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(json!({}));
+            content.push(json!({"type":"tool_use","id": tc.get("id").cloned().unwrap_or(json!("")), "name": f.get("name").cloned().unwrap_or(json!("")), "input": input}));
+        }
+    }
+    let stop = match choice.and_then(|c| c.get("finish_reason")).and_then(|s| s.as_str()) {
+        Some("stop") => "end_turn",
+        Some("length") => "max_tokens",
+        Some("tool_calls") => "tool_use",
+        _ => "end_turn",
+    };
+    let mut out = json!({
+        "id": body.get("id").cloned().unwrap_or_else(|| json!(format!("msg_{}", crate::log::now_ms()))),
+        "type": "message",
+        "role": "assistant",
+        "model": body.get("model").cloned().unwrap_or(json!("")),
+        "content": content,
+        "stop_reason": stop,
+    });
+    if let Some(u) = body.get("usage") {
+        out["usage"] = json!({"input_tokens": u.get("prompt_tokens").cloned().unwrap_or(json!(0)), "output_tokens": u.get("completion_tokens").cloned().unwrap_or(json!(0))});
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_to_responses_basic() {
+        let req = json!({
+            "model":"gpt-x",
+            "messages":[
+                {"role":"system","content":"be helpful"},
+                {"role":"user","content":"hi"}
+            ],
+            "stream": false,
+            "max_tokens": 123
+        });
+        let out = chat_to_responses(&req).unwrap();
+        assert_eq!(out["instructions"], "be helpful");
+        assert_eq!(out["max_output_tokens"], 123);
+        assert_eq!(out["input"][0]["role"], "user");
+        assert_eq!(out["input"][0]["content"][0]["text"], "hi");
+    }
+
+    #[test]
+    fn responses_resp_to_chat_basic() {
+        let resp = json!({
+            "id":"resp_1",
+            "object":"response",
+            "created_at": 10,
+            "model":"muse",
+            "status":"completed",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}],
+            "usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}
+        });
+        let out = responses_resp_to_chat(&resp).unwrap();
+        assert_eq!(out["object"], "chat.completion");
+        assert_eq!(out["choices"][0]["message"]["content"], "hello");
+        assert_eq!(out["choices"][0]["finish_reason"], "stop");
+        assert_eq!(out["usage"]["prompt_tokens"], 1);
+    }
+
+    #[test]
+    fn pick_prefers_native() {
+        let p = pick_upstream_protocol(|p| p=="chat-completions", "chat-completions", "responses", &[]);
+        assert_eq!(p.as_deref(), Some("chat-completions"));
+    }
+
+    #[test]
+    fn pick_translates_when_needed() {
+        let p = pick_upstream_protocol(|p| p=="responses", "chat-completions", "responses", &["chat-completions".into()]);
+        assert_eq!(p.as_deref(), Some("responses"));
+    }
+
+    #[test]
+    fn chat_sse_to_responses_text() {
+        let mut st = SseState::default();
+        let mut out = Vec::new();
+        let chunks = vec![
+            r#"{"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":null}]}"#,
+            r#"{"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+            "[DONE]",
+        ];
+        for c in chunks {
+            let events = translate_sse_event("chat-completions", "responses", &mut st, c);
+            out.extend(events);
+        }
+        let joined = out.join("\n");
+        assert!(joined.contains("response.created"));
+        assert!(joined.contains("response.output_text.delta"));
+        assert!(joined.contains("\"delta\":\"pong\""));
+        assert!(joined.contains("response.completed"));
+        assert!(joined.contains("[DONE]"));
+    }
+}

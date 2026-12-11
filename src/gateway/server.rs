@@ -27,6 +27,7 @@ use crate::gateway::agent;
 use crate::gateway::catalog::Catalog;
 use crate::gateway::config::{GatewayConfig, Stays};
 use crate::gateway::group;
+use crate::gateway::translate;
 use crate::gateway::upstream::{Upstream, retryable, truncate};
 
 /// 对外入口：调用方选的协议决定上游路径，原样转发。
@@ -370,6 +371,8 @@ async fn models(State(st): State<Arc<GatewayState>>, headers: HeaderMap) -> Resp
             .filter_map(|m| cat.get(m))
             .flat_map(|e| e.input_modalities.clone())
             .collect();
+        let native = group_endpoints(&members, &cat);
+        let compatible = compatible_group_endpoints(&members, &cat, &cfg);
         data.push(json!({
             "id": format!("group/{}", g.id),
             "object": "model",
@@ -380,13 +383,17 @@ async fn models(State(st): State<Arc<GatewayState>>, headers: HeaderMap) -> Resp
             "modalities": {"input": input, "output": ["text"]},
             "routing": g.routing.label(),
             "members": members,
-            "native_endpoints": group_endpoints(&group::resolve(g, &cat), &cat),
+            "native_endpoints": native,
+            "endpoints": compatible,
         }));
     }
     for e in &cat.models {
         if !cfg.model_enabled(&e.id) {
             continue;
         }
+        let ids = [e.id.clone()];
+        let native = native_endpoints(&ids, &cat);
+        let compatible = compatible_native_endpoints(&ids, &cat, &cfg);
         data.push(json!({
             "id": e.id,
             "object": "model",
@@ -397,7 +404,8 @@ async fn models(State(st): State<Arc<GatewayState>>, headers: HeaderMap) -> Resp
             "max_output_tokens": e.max_output,
             "limited_regions": e.limited_regions,
             "api": e.best_api(&cfg.protocol_priority),
-            "native_endpoints": native_endpoints(&[e.id.clone()], &cat),
+            "native_endpoints": native,
+            "endpoints": compatible,
             "modalities": {"input": e.input_modalities, "output": e.output_modalities},
             "pricing": {
                 "prompt": e.input_price,
@@ -474,14 +482,16 @@ async fn completion(
                     &format!("路由组 {gid} 里没有可用模型（成员都没匹配上）"),
                 );
             }
-            let available = group_endpoints(&resolved, &cat);
-            if available.is_empty() {
+            let available_native = group_endpoints(&resolved, &cat);
+            let available_compat = compatible_group_endpoints(&resolved, &cat, &cfg);
+            if available_compat.is_empty() {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     &format!(
-                        "路由组 {gid} 没有成员支持 {protocol} 入口；可用: {}",
-                        endpoint_list(&available)
+                        "路由组 {gid} 没有成员可用于 {protocol} 入口（含协议转换）；原生可用: {}；网关可用: {}",
+                        endpoint_list(&available_native),
+                        endpoint_list(&available_compat)
                     ),
                 );
             }
@@ -494,15 +504,19 @@ async fn completion(
                 ordered.retain(|m| m != &prev);
                 ordered.insert(0, prev);
             }
-            // 只留能以这个入口原样转发的成员；组里其他协议的模型走它们自己的入口。
-            ordered.retain(|m| cat.get(m).is_some_and(|e| e.supports(protocol)));
+            // 保留能直通或可经网关转换到该入口的成员；目录未知的成员保留，交给上游报错。
+            ordered.retain(|m| {
+                let Some(e) = cat.get(m) else { return true };
+                pick_upstream(protocol, e, &cfg).is_some()
+            });
             if ordered.is_empty() {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     &format!(
-                        "路由组 {gid} 没有成员支持 {protocol} 入口；可用: {}",
-                        endpoint_list(&available)
+                        "路由组 {gid} 没有成员可用于 {protocol} 入口（含协议转换）；原生可用: {}；网关可用: {}",
+                        endpoint_list(&available_native),
+                        endpoint_list(&available_compat)
                     ),
                 );
             }
@@ -516,12 +530,19 @@ async fn completion(
                     &format!("模型 {asked} 未启用（gateway.json 的 enabled_models）"),
                 );
             }
-            if !cat.get(&asked).is_some_and(|e| e.supports(protocol)) {
+            let Some(entry) = cat.get(&asked) else {
+                return error_response(
+                    StatusCode::NOT_FOUND,
+                    "model_not_found",
+                    &format!("目录里没有模型 {asked}"),
+                );
+            };
+            if pick_upstream(protocol, entry, &cfg).is_none() {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     &format!(
-                        "模型 {asked} 不支持 {protocol} 入口；可用: {}",
+                        "模型 {asked} 不支持 {protocol} 入口（含协议转换）；可用: {}",
                         endpoint_list(&native_endpoints(&[asked.clone()], &cat))
                     ),
                 );
@@ -550,15 +571,71 @@ async fn completion(
 
     let mut tries: Vec<RouteTry> = Vec::new();
     let mut last: Option<(u16, String, String)> = None; // 状态 / 正文 / 模型
+    let downstream_stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     for (i, member) in members.iter().enumerate() {
         let entry = cat.get(member);
         let limited = entry.map(|e| e.limited_regions).unwrap_or(false);
         let proxy = cfg.proxy.use_proxy(member, group_id.as_deref(), limited);
+        let upstream_protocol = entry
+            .and_then(|e| pick_upstream(protocol, e, &cfg))
+            .unwrap_or_else(|| protocol.to_string());
         let mut b = v.clone();
         b["model"] = json!(member);
+        if upstream_protocol != protocol {
+            b = match translate::translate_request(protocol, &upstream_protocol, &b) {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = format!("协议转换失败({protocol}->{upstream_protocol}): {e}");
+                    tries.push(RouteTry {
+                        member: member.clone(),
+                        status: 400,
+                        ms: 0,
+                        error: truncate(&msg, 200),
+                    });
+                    let last_one = i + 1 == members.len();
+                    if last_one {
+                        st.record(RouteEvent {
+                            seq,
+                            ts_ms: crate::log::now_ms(),
+                            agent: client.id.clone(),
+                            agent_name: client.name.to_string(),
+                            session: session.clone(),
+                            asked: asked.clone(),
+                            group: group_id.clone(),
+                            routing: routing.clone(),
+                            members: members.clone(),
+                            tries,
+                            final_model: member.clone(),
+                            status: 400,
+                            ms: started.elapsed().as_millis() as u64,
+                        });
+                        return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", &msg);
+                    }
+                    last = Some((400, msg, member.clone()));
+                    continue;
+                }
+            };
+            b["model"] = json!(member);
+        }
+        // chat 下游直通时补 include_usage；转换后的目标协议按需处理
+        if upstream_protocol == "chat-completions" && downstream_stream {
+            let has = b
+                .get("stream_options")
+                .and_then(|o| o.get("include_usage"))
+                .and_then(|u| u.as_bool())
+                .is_some();
+            if !has {
+                if let Some(obj) = b.as_object_mut() {
+                    let so = obj.entry("stream_options").or_insert_with(|| json!({}));
+                    if let Some(so) = so.as_object_mut() {
+                        so.entry("include_usage").or_insert(json!(true));
+                    }
+                }
+            }
+        }
         let t0 = Instant::now();
 
-        match upstream.chat(&b, entry, protocol, proxy, &session).await {
+        match upstream.chat(&b, entry, &upstream_protocol, proxy, &session).await {
             Ok(resp) => {
                 let status = resp.status();
                 let last_one = i + 1 == members.len();
@@ -594,9 +671,9 @@ async fn completion(
                         group: group_id.clone(),
                         agent: client.id.clone(),
                         agent_name: client.name.to_string(),
-                        protocol: protocol.to_string(),
+                        protocol: if upstream_protocol == protocol { protocol.to_string() } else { format!("{protocol}->{upstream_protocol}") },
                         status: status.as_u16(),
-                        stream: v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false),
+                        stream: downstream_stream,
                         total_ms: started.elapsed().as_millis() as u64,
                         ttft_ms: None,
                         prompt_tokens: None,
@@ -604,7 +681,7 @@ async fn completion(
                         total_tokens: None,
                         tps: None,
                     };
-                    return forward(resp, st.clone(), rec, started).await;
+                    return forward(resp, st.clone(), rec, started, protocol, &upstream_protocol, downstream_stream).await;
                 }
                 let code = status.as_u16();
                 let text = truncate(&resp.text().await.unwrap_or_default(), 400);
@@ -643,11 +720,12 @@ async fn completion(
                 let msg = e.to_string();
                 tries.push(RouteTry {
                     member: member.clone(),
-                    status: 0,
+                    status: 502,
                     ms: t0.elapsed().as_millis() as u64,
                     error: truncate(&msg, 200),
                 });
-                if i + 1 == members.len() {
+                let last_one = i + 1 == members.len();
+                if last_one {
                     st.record(RouteEvent {
                         seq,
                         ts_ms: crate::log::now_ms(),
@@ -660,32 +738,18 @@ async fn completion(
                         members: members.clone(),
                         tries,
                         final_model: member.clone(),
-                        status: 0,
+                        status: 502,
                         ms: started.elapsed().as_millis() as u64,
                     });
                     return error_response(StatusCode::BAD_GATEWAY, "upstream_unreachable", &msg);
                 }
-                log::warn!("{member} 请求失败，试下一个: {msg}");
-                last = Some((0, msg, member.clone()));
+                log::warn!("{member} 连接失败，试下一个: {}", truncate(&msg, 120));
+                last = Some((502, msg, member.clone()));
             }
         }
     }
-    let (code, text, member) = last.unwrap_or((502, "没有可用的成员".into(), String::new()));
-    st.record(RouteEvent {
-        seq,
-        ts_ms: crate::log::now_ms(),
-        agent: client.id,
-        agent_name: client.name.to_string(),
-        session,
-        asked,
-        group: group_id,
-        routing,
-        members,
-        tries,
-        final_model: member.clone(),
-        status: code,
-        ms: started.elapsed().as_millis() as u64,
-    });
+
+    let (code, text, member) = last.unwrap_or((502, "没有可用成员".into(), asked.clone()));
     error_response(
         StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
         "upstream_error",
@@ -718,12 +782,15 @@ async fn messages(
     completion(st, headers, body, "messages").await
 }
 
-/// 把上游响应（含流式）原样交给客户端，同时旁路采集 token/TPS。
+/// 把上游响应交给客户端；同协议直通，跨协议时做 JSON/SSE 转换。
 async fn forward(
     resp: reqwest::Response,
     st: Arc<GatewayState>,
     rec: crate::gateway::metrics::UsageRecord,
     started: Instant,
+    downstream_protocol: &str,
+    upstream_protocol: &str,
+    downstream_stream: bool,
 ) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
@@ -736,7 +803,44 @@ async fn forward(
         .as_ref()
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
-        .unwrap_or(false);
+        .unwrap_or(downstream_stream);
+
+    let needs_translate = downstream_protocol != upstream_protocol;
+
+    // 非直通 + 非 SSE：缓冲 JSON 后转换
+    if needs_translate && !is_sse {
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => return error_response(StatusCode::BAD_GATEWAY, "upstream_error", &format!("读取上游响应失败: {e}")),
+        };
+        let mut rec2 = rec;
+        rec2.ttft_ms = Some(started.elapsed().as_millis() as u64);
+        rec2.total_ms = rec2.ttft_ms.unwrap_or(0);
+        let (p,c,t) = crate::gateway::metrics::parse_usage_from_json_bytes(&bytes);
+        rec2.prompt_tokens = p;
+        rec2.completion_tokens = c;
+        rec2.total_tokens = t.or_else(|| match (p,c) { (Some(p),Some(c)) => Some(p+c), _ => None });
+        rec2.tps = crate::gateway::metrics::UsageRecord::calc_tps(rec2.completion_tokens, rec2.total_ms, rec2.ttft_ms);
+        st.record_metric(rec2);
+        let parsed: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                // can't parse, pass through
+                let mut out = Response::new(Body::from(bytes));
+                *out.status_mut() = status;
+                if let Some(ct) = content_type { out.headers_mut().insert(header::CONTENT_TYPE, ct); }
+                return out;
+            }
+        };
+        let converted = match translate::translate_response_json(upstream_protocol, downstream_protocol, &parsed) {
+            Ok(v) => v,
+            Err(e) => return error_response(StatusCode::BAD_GATEWAY, "translate_error", &format!("响应协议转换失败: {e}")),
+        };
+        let mut out = Json(converted).into_response();
+        *out.status_mut() = status;
+        if let Some(id) = request_id { out.headers_mut().insert("x-request-id", id); }
+        return out;
+    }
 
     let tap = Arc::new(Mutex::new(TapState::default()));
     let guard = Arc::new(Mutex::new(Some(TapGuard {
@@ -767,10 +871,32 @@ async fn forward(
         chunk
     });
 
-    let body = Body::from_stream(GuardedStream { inner: stream, _guard: guard });
+    let body = if needs_translate && is_sse {
+        let from = upstream_protocol.to_string();
+        let to = downstream_protocol.to_string();
+        let conv_state = Arc::new(Mutex::new(translate::SseState::default()));
+        let converted = stream.map(move |chunk: Result<bytes::Bytes, reqwest::Error>| {
+            match chunk {
+                Ok(bytes) => {
+                    let mut stt = conv_state.lock().unwrap();
+                    let out = translate::translate_sse_chunk(&from, &to, &mut stt, &bytes);
+                    Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::from(out))
+                }
+                Err(e) => Err(e),
+            }
+        });
+        let boxed: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>> = Box::pin(converted);
+        Body::from_stream(GuardedStream { inner: boxed, _guard: guard })
+    } else {
+        let boxed: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>> = Box::pin(stream);
+        Body::from_stream(GuardedStream { inner: boxed, _guard: guard })
+    };
+
     let mut out = Response::new(body);
     *out.status_mut() = status;
-    if let Some(ct) = content_type {
+    if needs_translate && is_sse {
+        out.headers_mut().insert(header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/event-stream; charset=utf-8"));
+    } else if let Some(ct) = content_type {
         out.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
     if let Some(id) = request_id {
@@ -842,8 +968,11 @@ where
 
 // ------------------------------------------------------------ 工具
 
-/// 哪些入口能原样转发。单模型要求自己支持；组只要有成员支持即可
-/// （不做协议转换，所以不同成员落在不同入口上）。
+/// 为成员选择上游协议：优先原生直通，否则选可转换协议。
+fn pick_upstream(downstream: &str, entry: &crate::gateway::catalog::ModelEntry, cfg: &GatewayConfig) -> Option<String> {
+    translate::pick_upstream_protocol(|p| entry.supports(p), downstream, &entry.recommended_api, &cfg.protocol_priority)
+}
+
 fn endpoints_for(ids: &[String], cat: &Catalog, all: bool) -> Vec<&'static str> {
     ENTRYPOINTS
         .iter()
@@ -865,6 +994,29 @@ fn native_endpoints(ids: &[String], cat: &Catalog) -> Vec<&'static str> {
 
 fn group_endpoints(ids: &[String], cat: &Catalog) -> Vec<&'static str> {
     endpoints_for(ids, cat, false)
+}
+
+fn compatible_endpoints_for(ids: &[String], cat: &Catalog, cfg: &GatewayConfig, all: bool) -> Vec<&'static str> {
+    ENTRYPOINTS
+        .iter()
+        .filter(|(p, _)| {
+            let hit = |id: &String| cat.get(id).is_some_and(|e| pick_upstream(p, e, cfg).is_some());
+            if all {
+                ids.iter().all(hit)
+            } else {
+                ids.iter().any(hit)
+            }
+        })
+        .map(|(_, path)| *path)
+        .collect()
+}
+
+fn compatible_native_endpoints(ids: &[String], cat: &Catalog, cfg: &GatewayConfig) -> Vec<&'static str> {
+    compatible_endpoints_for(ids, cat, cfg, true)
+}
+
+fn compatible_group_endpoints(ids: &[String], cat: &Catalog, cfg: &GatewayConfig) -> Vec<&'static str> {
+    compatible_endpoints_for(ids, cat, cfg, false)
 }
 
 fn endpoint_list(paths: &[&'static str]) -> String {
@@ -1161,17 +1313,14 @@ mod tests {
     #[tokio::test]
     async fn endpoint_decides_which_group_members_are_eligible() {
         let st = state(GatewayConfig::default(), cat());
-        // 免费组只有 muse 支持 responses，chat 入口下没有可用成员
-        let (status, body) =
-            post_json_to(st.clone(), "/v1/chat/completions", r#"{"model":"group/free","messages":[]}"#)
+        // 免费组只有 muse 原生支持 responses；chat 入口下可经网关转换后命中 muse
+        let (status, _body) =
+            post_json_to(st.clone(), "/v1/chat/completions", r#"{"model":"group/free","messages":[{"role":"user","content":"hi"}]}"#)
                 .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("/v1/responses"));
+        // 不是 400（说明没被协议过滤掉）；上游 mock 不可达，所以是 502
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
 
-        // 换到 responses 入口：muse 被选中，上游不可达所以是 502 而不是 400
+        // 换到 responses 入口：muse 原生直通，上游不可达所以也是 502
         let (status, _) = post_json_to(st, "/v1/responses", r#"{"model":"group/free","input":"hi"}"#).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
     }
@@ -1181,17 +1330,14 @@ mod tests {
         let mut cfg = GatewayConfig::default();
         cfg.enabled_models.push("deepseek-v4.1-flash".into());
         let st = state(cfg, cat());
-        let (status, body) = post_json_to(
+        let (status, _body) = post_json_to(
             st,
             "/v1/responses",
             r#"{"model":"deepseek-v4.1-flash","input":"hi"}"#,
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("不支持 responses 入口"));
+        // deepseek 只有 chat 原生，但网关可把 responses 请求转换为 chat-completions
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]

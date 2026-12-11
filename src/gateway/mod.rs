@@ -16,6 +16,7 @@ pub mod group;
 pub mod metrics;
 pub mod server;
 pub mod sync;
+pub mod translate;
 pub mod upstream;
 pub mod usage;
 
