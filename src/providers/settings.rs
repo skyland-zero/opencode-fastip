@@ -17,7 +17,7 @@ pub struct TargetSettings {
     pub models: Option<Vec<String>>,
     /// 默认模型 id；空 = 勾选里的第一个。
     pub default_model: String,
-    /// pi：是否把网关模型并进 `enabledModels`。
+    /// pi：是否用网关勾选的路由组/模型整体替换 `enabledModels`。
     pub scoped_models: bool,
 }
 

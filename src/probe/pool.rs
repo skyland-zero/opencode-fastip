@@ -5,6 +5,9 @@
 //!
 //! 并发上限 32 是实测结论：NSH 的 `net.connect` 单 VM 上限就是 32 个 socket，
 //! 沿用同一水位便于对照；再高会打满出口、反而放大抖动。
+//!
+//! 输入侧用「共享迭代器 + 有界输出通道」，不再把 n 个 `(index, item)`
+//! 一次性塞进无界 channel：768 个候选时省掉一份完整拷贝。
 
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -27,29 +30,22 @@ where
     let workers = workers.clamp(1, n);
     let f = Arc::new(f);
 
-    // 输入队列：谁先取到谁做
-    let (in_tx, in_rx) = mpsc::channel::<(usize, T)>();
-    for (i, item) in items.into_iter().enumerate() {
-        // 容量不设限，发送不会失败
-        let _ = in_tx.send((i, item));
-    }
-    drop(in_tx);
-    let in_rx = Arc::new(Mutex::new(in_rx));
+    // 输入侧：worker 从共享迭代器里取，锁只覆盖「取出一个元素」，
+    // 执行 f 时不持锁。不在 channel 里排 n 份拷贝。
+    let iter = Arc::new(Mutex::new(items.into_iter().enumerate()));
 
+    // 输出侧：通道只起到汇聚作用，最多同时存在 workers 个结果。
     let (out_tx, out_rx) = mpsc::channel::<(usize, R)>();
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            let in_rx = Arc::clone(&in_rx);
+            let iter = Arc::clone(&iter);
             let out_tx = out_tx.clone();
             let f = Arc::clone(&f);
             scope.spawn(move || {
                 loop {
-                    let next = match in_rx.lock() {
-                        Ok(g) => g.recv(),
-                        Err(_) => break,
-                    };
-                    let Ok((i, item)) = next else { break };
+                    let next = { iter.lock().unwrap().next() };
+                    let Some((i, item)) = next else { break };
                     let r = f(item);
                     if out_tx.send((i, r)).is_err() {
                         break;
@@ -61,7 +57,7 @@ where
         drop(out_tx);
 
         let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
-        for (i, r) in out_rx.iter() {
+        for (i, r) in out_rx {
             slots[i] = Some(r);
         }
         slots.into_iter().flatten().collect()

@@ -5,7 +5,9 @@ use nsh_core::prelude::*;
 
 use super::state::AppState;
 use super::widgets as w;
-use crate::gateway::config::{generate_key, mask_key, mask_proxy, GatewayConfig, GroupConfig};
+use crate::gateway::config::{
+    generate_key, mask_key, mask_proxy, GatewayConfig, GroupConfig, ProxyMode,
+};
 
 pub fn page(st: AppState) -> View {
     let t = theme();
@@ -19,6 +21,7 @@ pub fn page(st: AppState) -> View {
                     .p(px(16.0))
                     .gap(px(16.0))
                     .child(gateway_group(st.clone()))
+                    .child(proxy_exceptions_group(st.clone()))
                     .child(groups_group(st.clone()))
                     .child(models_group(st.clone())),
             ),
@@ -38,6 +41,9 @@ fn gateway_group(st: AppState) -> View {
     let s_on = st.clone();
     let s_listen = st.clone();
     let s_proxy = st.clone();
+    let s_user = st.clone();
+    let s_pass = st.clone();
+    let s_scope = st.clone();
     let s_proto = st.clone();
     w::group(
         "网关（本地供应商）",
@@ -148,14 +154,65 @@ fn gateway_group(st: AppState) -> View {
             w::row(
                 "代理",
                 move || mask_proxy(&s_proxy.gateway.get().proxy.url),
-                edit_text(
+                edit_optional(
                     st.clone(),
                     "代理地址",
-                    "上游请求走的代理，如 http://127.0.0.1:7892；留空直连",
-                    "http://127.0.0.1:7892",
+                    "上游请求走的代理：http://127.0.0.1:7892 或 socks5h://host:1080；留空直连",
+                    "socks5h://host:1080",
+                    false,
                     |c| c.proxy.url.clone(),
                     |cfg, v| cfg.proxy.url = v,
                 ),
+            ),
+            w::row(
+                "代理用户名",
+                move || {
+                    let u = s_user.gateway.get().proxy.username;
+                    if u.trim().is_empty() {
+                        "未设置".to_string()
+                    } else {
+                        u
+                    }
+                },
+                edit_optional(
+                    st.clone(),
+                    "代理用户名",
+                    "代理认证用户名；留空表示不认证（也可把 user:pass@ 写进代理地址）",
+                    "user",
+                    false,
+                    |c| c.proxy.username.clone(),
+                    |cfg, v| cfg.proxy.username = v,
+                ),
+            ),
+            w::row(
+                "代理密码",
+                move || mask_key(&s_pass.gateway.get().proxy.password),
+                edit_optional(
+                    st.clone(),
+                    "代理密码",
+                    "代理认证密码；留空表示无密码",
+                    "••••••",
+                    true,
+                    |c| c.proxy.password.clone(),
+                    |cfg, v| cfg.proxy.password = v,
+                ),
+            ),
+            w::row(
+                "代理范围",
+                "仅区域受限模型按目录标记走代理；所有模型则一律走代理（可用例外覆盖）",
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(w::badge(
+                        move || s_scope.gateway.get().proxy.limited_regions.label(),
+                        w::accent(),
+                    ))
+                    .child(w::ghost_button("切换").on_press(move || {
+                        let mut cfg = s_scope.gateway.get();
+                        cfg.proxy.limited_regions = cfg.proxy.limited_regions.next();
+                        s_scope.save_gateway(cfg);
+                    })),
             ),
             w::row(
                 "目录首选协议",
@@ -209,6 +266,146 @@ fn edit_text(
             },
         );
     })
+}
+
+/// 可清空的字段（代理账号/密码）：允许输入空值，密码可掩码。
+fn edit_optional(
+    st: AppState,
+    title: &'static str,
+    desc: &'static str,
+    placeholder: &'static str,
+    secret: bool,
+    field: fn(&GatewayConfig) -> String,
+    apply: fn(&mut GatewayConfig, String),
+) -> nsh_base::ButtonElement {
+    w::ghost_button("编辑").on_press(move || {
+        let s = st.clone();
+        let current = field(&s.gateway.get());
+        super::prompt::open(
+            &s,
+            super::prompt::Prompt {
+                title,
+                desc,
+                placeholder,
+                initial: current,
+                secret,
+                target: String::new(),
+                action: super::prompt::PromptKind::GatewayOptional(apply),
+            },
+        );
+    })
+}
+
+// ------------------------------------------------------------ 代理例外
+
+fn proxy_exceptions_group(st: AppState) -> View {
+    let s = st.clone();
+    let s_add = st.clone();
+    view()
+        .w_full()
+        .gap(px(8.0))
+        .child(w::section("代理例外"))
+        .child(
+            w::panel()
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .child(each(
+                            move || {
+                                s.gateway
+                                    .get()
+                                    .proxy
+                                    .models
+                                    .into_iter()
+                                    .collect::<Vec<_>>()
+                            },
+                            |(k, _): &(String, ProxyMode)| k.clone(),
+                            move |item, _| exception_chip(st.clone(), item.get()),
+                        ))
+                        .child(
+                            w::ghost_button("＋ 添加例外")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .on_press(move || add_exception(s_add.clone())),
+                        ),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .child(w::footnote(
+                            "例外优先于代理范围：模型 id 或 group/<id>；切换顺序 代理 → 直连 → 删除",
+                        )),
+                ),
+        )
+}
+
+fn exception_chip(st: AppState, entry: (String, ProxyMode)) -> View {
+    let (key, mode) = entry;
+    let s_cycle = st.clone();
+    let s_del = st.clone();
+    let k_cycle = key.clone();
+    let k_del = key.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(theme().muted)
+        .child(w::mono(format!("{key} · {}", mode.label()), 11.0))
+        .child(
+            w::ghost_button("切换")
+                .px(px(4.0))
+                .py(px(0.0))
+                .on_press(move || {
+                    let mut cfg = s_cycle.gateway.get();
+                    if let Some(m) = cfg.proxy.models.get_mut(&k_cycle) {
+                        let next = m.next();
+                        if next == ProxyMode::Auto {
+                            cfg.proxy.models.remove(&k_cycle);
+                        } else {
+                            *m = next;
+                        }
+                        s_cycle.save_gateway(cfg);
+                    }
+                }),
+        )
+        .child(
+            w::ghost_button("✕")
+                .px(px(4.0))
+                .py(px(0.0))
+                .on_press(move || {
+                    let mut cfg = s_del.gateway.get();
+                    cfg.proxy.models.remove(&k_del);
+                    s_del.save_gateway(cfg);
+                }),
+        )
+}
+
+fn add_exception(st: AppState) {
+    super::prompt::open(
+        &st,
+        super::prompt::Prompt {
+            title: "代理例外",
+            desc: "模型 id 或 group/<id>；优先于代理范围设置",
+            placeholder: "group/deepseek",
+            initial: String::new(),
+            secret: false,
+            target: String::new(),
+            action: super::prompt::PromptKind::Gateway(|cfg, v| {
+                cfg.proxy.models.insert(v, ProxyMode::Proxy);
+            }),
+        },
+    );
 }
 
 // ------------------------------------------------------------ 路由组

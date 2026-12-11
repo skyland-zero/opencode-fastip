@@ -107,12 +107,37 @@ pub enum ProxyMode {
     Direct,
 }
 
+impl ProxyMode {
+    /// 所有模式（界面里循环切换用）。
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Proxy, Self::Direct];
+
+    /// 下一个模式（循环）。
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "仅区域受限模型",
+            Self::Proxy => "所有模型",
+            Self::Direct => "不用代理",
+        }
+    }
+}
+
 /// 代理设置。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProxyConfig {
-    /// 代理地址，如 `http://127.0.0.1:7892`；空表示没有代理。
+    /// 代理地址，如 `http://127.0.0.1:7892` 或 `socks5h://host:1080`；空表示没有代理。
     pub url: String,
+    /// 代理认证用户名；空表示不认证（也可以把 `user:pass@` 写进地址）。
+    #[serde(default)]
+    pub username: String,
+    /// 代理认证密码；空表示无密码。
+    #[serde(default)]
+    pub password: String,
     /// 区域受限模型（上游 `/v1/models` 的 `go.limited_regions`）怎么走。
     pub limited_regions: ProxyMode,
     /// 按模型覆盖：`模型 id` 或 `group/<id>` → 模式。
@@ -123,6 +148,8 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             url: String::new(),
+            username: String::new(),
+            password: String::new(),
             limited_regions: ProxyMode::Auto,
             models: BTreeMap::new(),
         }
@@ -133,6 +160,15 @@ impl ProxyConfig {
     /// 是否配了可用代理。
     pub fn available(&self) -> bool {
         !self.url.trim().is_empty()
+    }
+
+    /// 构建上游 client 用到的参数：改范围/模型覆盖不需要重建客户端。
+    pub fn client_params(&self) -> (&str, &str, &str) {
+        (
+            self.url.trim(),
+            self.username.as_str(),
+            self.password.as_str(),
+        )
     }
 
     /// 这个模型该走代理吗？`limited` 是上游说的区域受限。
@@ -482,6 +518,16 @@ impl GatewayConfig {
             self.request_timeout_seconds = 600;
             fixed.push("request_timeout_seconds");
         }
+        // 代理：地址与用户名去空白；密码原样保留（空格可能是密码的一部分）。
+        self.proxy.url = self.proxy.url.trim().to_string();
+        self.proxy.username = self.proxy.username.trim().to_string();
+        self.proxy.models = self
+            .proxy
+            .models
+            .iter()
+            .map(|(k, v)| (k.trim().to_string(), *v))
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
         // 直连模型：去空白、去重（顺序保留）
         self.enabled_models = {
             let mut seen = std::collections::BTreeSet::new();
@@ -610,6 +656,61 @@ mod tests {
         assert_eq!(GroupConfig::slug("  DeepSeek  "), "deepseek");
         assert_eq!(GroupConfig::slug("a--b__c"), "a-b-c");
         assert_eq!(GroupConfig::slug("中文"), "");
+    }
+
+    #[test]
+    fn proxy_mode_cycles_and_labels() {
+        assert_eq!(ProxyMode::Auto.next(), ProxyMode::Proxy);
+        assert_eq!(ProxyMode::Proxy.next(), ProxyMode::Direct);
+        assert_eq!(ProxyMode::Direct.next(), ProxyMode::Auto);
+        assert_eq!(ProxyMode::Auto.label(), "仅区域受限模型");
+        assert_eq!(ProxyMode::Proxy.label(), "所有模型");
+        assert_eq!(ProxyMode::Direct.label(), "不用代理");
+    }
+
+    #[test]
+    fn proxy_credentials_default_empty_and_round_trip() {
+        let mut c = GatewayConfig::default();
+        assert_eq!(c.proxy.username, "");
+        assert_eq!(c.proxy.password, "");
+        c.proxy.url = "socks5h://host:1080".into();
+        c.proxy.username = "u".into();
+        c.proxy.password = "p".into();
+        c.sanitize();
+        assert_eq!(
+            c.proxy.client_params(),
+            ("socks5h://host:1080", "u", "p")
+        );
+        let text = serde_json::to_string(&c).unwrap();
+        let back: GatewayConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.proxy, c.proxy);
+        // 老配置没有这两个字段也能读
+        let old: ProxyConfig = serde_json::from_str(
+            r#"{"url":"http://127.0.0.1:7890","limited_regions":"proxy"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.username, "");
+        assert_eq!(old.password, "");
+        assert!(old.use_proxy("any-model", None, false));
+    }
+
+    #[test]
+    fn sanitize_trims_proxy_fields() {
+        let mut c = GatewayConfig {
+            proxy: ProxyConfig {
+                url: "  socks5h://host:1080  ".into(),
+                username: "  user  ".into(),
+                password: "  p a s s  ".into(),
+                models: [(" bad ".into(), ProxyMode::Proxy)].into_iter().collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        c.sanitize();
+        assert_eq!(c.proxy.url, "socks5h://host:1080");
+        assert_eq!(c.proxy.username, "user");
+        assert_eq!(c.proxy.password, "  p a s s  ", "密码不裁剪");
+        assert!(c.proxy.models.contains_key("bad"));
     }
 
     #[test]

@@ -76,12 +76,14 @@ pub struct GatewayState {
     pub upstream: RwLock<Upstream>,
     /// 每个组的轮换计数（rotate / weight）。
     rounds: Mutex<BTreeMap<String, u64>>,
-    /// 会话粘性：session id → 上次服务的成员。
-    sessions: Mutex<BTreeMap<String, String>>,
+    /// 会话粘性：session id →（上次服务的成员, 最后使用时间 ms）。
+    sessions: Mutex<BTreeMap<String, (String, u64)>>,
     /// 最近路由事件（尾部最新）。
     recent: Mutex<VecDeque<RouteEvent>>,
     /// 近 72 小时 token/TPS 记录。
     metrics: Mutex<VecDeque<crate::gateway::metrics::UsageRecord>>,
+    /// metrics 写入次数；UI 用它跳过没有新写入的全量快照克隆。
+    metrics_version: std::sync::atomic::AtomicU64,
     metrics_writes: std::sync::atomic::AtomicU64,
     seq: std::sync::atomic::AtomicU64,
 }
@@ -96,19 +98,35 @@ impl GatewayState {
     }
 
     fn remembered(&self, session: &str, members: &[String]) -> Option<String> {
-        let m = self.sessions.lock().unwrap();
-        m.get(session)
-            .filter(|prev| members.iter().any(|x| x == *prev))
-            .cloned()
+        let mut m = self.sessions.lock().unwrap();
+        let hit = m
+            .get(session)
+            .filter(|(prev, _)| members.iter().any(|x| x == prev))
+            .map(|(prev, _)| prev.clone());
+        if hit.is_some()
+            && let Some(v) = m.get_mut(session)
+        {
+            v.1 = crate::log::now_ms();
+        }
+        hit
     }
 
     fn remember(&self, session: &str, member: &str) {
         let mut m = self.sessions.lock().unwrap();
-        // 简单上限，防长跑进程无限增长
-        if m.len() > 4096 {
-            m.clear();
+        let now = crate::log::now_ms();
+        // 到上限时淘汰最旧的 1/4，而不是全清：全清会让所有会话的粘性同时丢失。
+        if m.len() >= 4096 && !m.contains_key(session) {
+            let mut oldest: Vec<(String, u64)> = m
+                .iter()
+                .map(|(k, (_, t))| (k.clone(), *t))
+                .collect();
+            oldest.sort_by_key(|(_, t)| *t);
+            let drop_n = (oldest.len() / 4).max(1);
+            for (k, _) in oldest.into_iter().take(drop_n) {
+                m.remove(&k);
+            }
         }
-        m.insert(session.to_string(), member.to_string());
+        m.insert(session.to_string(), (member.to_string(), now));
     }
 
     /// 记录一条路由事件（最近 N 条，尾部最新）。
@@ -133,6 +151,8 @@ impl GatewayState {
             let now = crate::log::now_ms();
             crate::gateway::metrics::prune_records(&mut q, now);
         }
+        self.metrics_version
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Err(e) = crate::gateway::metrics::append_record(&rec) {
             log::warn!("写入 gateway-usage.jsonl 失败: {e}");
         }
@@ -155,6 +175,17 @@ impl GatewayState {
 
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// metrics 写入版本：没变说明 UI 手里的快照仍然有效。
+    pub fn metrics_version(&self) -> u64 {
+        self.metrics_version
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// 已分配的最大路由事件 seq：没变说明没有新事件需要同步。
+    pub fn route_seq(&self) -> u64 {
+        self.seq.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// 热更新运行中的配置：组、成员顺序、路由、白名单、代理与上游客户端立即生效。
@@ -180,17 +211,17 @@ impl GatewayState {
             cfg.enabled = old.enabled;
         }
 
-        // base / key / 代理 URL / 超时是上游 client 的构建参数，变了就重建。
+        // base / key / 代理地址与凭据 / 超时是上游 client 的构建参数，变了就重建。
+        // 代理范围与按模型覆盖不需要重建：每个请求都会重新读取当前配置。
         let rebuild = cfg.upstream_base != old.upstream_base
             || cfg.upstream_key != old.upstream_key
-            || cfg.proxy.url != old.proxy.url
+            || cfg.proxy.client_params() != old.proxy.client_params()
             || cfg.request_timeout_seconds != old.request_timeout_seconds;
         if rebuild {
-            let proxy = cfg.proxy.available().then(|| cfg.proxy.url.clone());
             let upstream = Upstream::new(
                 &cfg.upstream_base,
                 &cfg.upstream_key,
-                proxy.as_deref(),
+                &cfg.proxy,
                 Duration::from_secs(cfg.request_timeout_seconds),
             )
             .map_err(|e| format!("重建上游客户端失败: {e}"))?;
@@ -221,15 +252,17 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
         log::warn!("gateway.json 修正了字段: {}", fixed.join(", "));
     }
     let catalog = Catalog::load_cached().unwrap_or_default();
-    let proxy = cfg.proxy.available().then(|| cfg.proxy.url.clone());
     let upstream = Upstream::new(
         &cfg.upstream_base,
         &cfg.upstream_key,
-        proxy.as_deref(),
+        &cfg.proxy,
         Duration::from_secs(cfg.request_timeout_seconds),
     )
     .map_err(|e| std::io::Error::other(e.to_string()))?;
 
+    // 有历史记录时版本从 1 起，让 UI 首帧能拉到全量（0 = 空快照）。
+    let loaded_metrics = crate::gateway::metrics::load_recent(crate::log::now_ms());
+    let initial_metrics_version = u64::from(!loaded_metrics.is_empty());
     let st = Arc::new(GatewayState {
         config: RwLock::new(cfg.clone()),
         catalog: RwLock::new(catalog),
@@ -237,7 +270,8 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
         rounds: Mutex::new(BTreeMap::new()),
         sessions: Mutex::new(BTreeMap::new()),
         recent: Mutex::new(VecDeque::new()),
-        metrics: Mutex::new(crate::gateway::metrics::load_recent(crate::log::now_ms())),
+        metrics: Mutex::new(loaded_metrics),
+        metrics_version: std::sync::atomic::AtomicU64::new(initial_metrics_version),
         metrics_writes: std::sync::atomic::AtomicU64::new(0),
         seq: std::sync::atomic::AtomicU64::new(0),
     });
@@ -721,7 +755,9 @@ async fn forward(
             if t.first_byte_ms.is_none() && !bytes.is_empty() {
                 t.first_byte_ms = Some(started.elapsed().as_millis() as u64);
             }
-            const MAX: usize = 64 * 1024;
+            // usage 只出现在响应尾部（SSE 最后一个 data 事件 / JSON 的 usage 字段），
+            // 8 KB 足够覆盖；每个并发请求少占 56 KB。
+            const MAX: usize = 8 * 1024;
             t.tail.extend_from_slice(bytes);
             if t.tail.len() > MAX {
                 let drop_n = t.tail.len() - MAX;
@@ -895,8 +931,13 @@ mod tests {
     use tower::ServiceExt;
 
     fn state(cfg: GatewayConfig, cat: Catalog) -> Arc<GatewayState> {
-        let upstream =
-            Upstream::new("http://127.0.0.1:9/v1", "k", None, Duration::from_secs(1)).unwrap();
+        let upstream = Upstream::new(
+            "http://127.0.0.1:9/v1",
+            "k",
+            &cfg.proxy,
+            Duration::from_secs(1),
+        )
+        .unwrap();
         Arc::new(GatewayState {
             config: RwLock::new(cfg),
             catalog: RwLock::new(cat),
@@ -905,6 +946,7 @@ mod tests {
             sessions: Mutex::new(BTreeMap::new()),
             recent: Mutex::new(VecDeque::new()),
             metrics: Mutex::new(VecDeque::new()),
+            metrics_version: std::sync::atomic::AtomicU64::new(0),
             metrics_writes: std::sync::atomic::AtomicU64::new(0),
             seq: std::sync::atomic::AtomicU64::new(0),
         })

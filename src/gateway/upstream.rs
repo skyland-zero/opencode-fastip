@@ -2,12 +2,14 @@
 //!
 //! TLS 与项目其余部分一致：rustls + ring + webpki-roots（不引 aws-lc-rs）。
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::Client;
 use serde_json::Value;
 
 use crate::gateway::catalog::{protocol_path, Catalog, ModelEntry};
+use crate::gateway::config::ProxyConfig;
 
 /// 上游错误。
 #[derive(Debug)]
@@ -55,26 +57,28 @@ impl Upstream {
     pub fn new(
         base: &str,
         key: &str,
-        proxy: Option<&str>,
+        proxy: &ProxyConfig,
         timeout: Duration,
     ) -> Result<Self, UpstreamError> {
         let tls = tls_config();
-        let make = |proxy: Option<&str>| -> Result<Client, reqwest::Error> {
+        let make = |proxy: Option<&ProxyConfig>| -> Result<Client, reqwest::Error> {
             let mut b = Client::builder()
                 .user_agent(concat!("opencode-fastip-gateway/", env!("CARGO_PKG_VERSION")))
                 .timeout(timeout)
                 .connect_timeout(Duration::from_secs(15))
                 .use_preconfigured_tls(tls.clone());
-            if let Some(url) = proxy {
-                b = b.proxy(reqwest::Proxy::all(url)?);
+            if let Some(p) = proxy.filter(|p| p.available()) {
+                let mut pr = reqwest::Proxy::all(p.url.trim())?;
+                if !p.username.is_empty() {
+                    // 标准代理写 Proxy-Authorization；SOCKS5 用同一组凭据认证。
+                    pr = pr.basic_auth(p.username.as_str(), p.password.as_str());
+                }
+                b = b.proxy(pr);
             }
             b.build()
         };
         let direct = make(None)?;
-        let proxied = match proxy.map(str::trim).filter(|u| !u.is_empty()) {
-            Some(url) => Some(make(Some(url))?),
-            None => None,
-        };
+        let proxied = proxy.available().then(|| make(Some(proxy))).transpose()?;
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),
             key: key.trim().to_string(),
@@ -151,12 +155,21 @@ impl Upstream {
 }
 
 /// rustls 配置：与项目其余部分一致（ring + webpki 根证书）。
+///
+/// 额度刷新每 60 秒会重建一次 `Upstream`，配置热更新也会；根证书只解析一次，
+/// 取用时 `clone` 是浅拷贝（内部多为 Arc），成本很低。
+static TLS_CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
+
 fn tls_config() -> rustls::ClientConfig {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    TLS_CONFIG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+        })
+        .clone()
 }
 
 /// 正文截断（日志与错误信息用）。
@@ -197,7 +210,13 @@ mod tests {
 
     #[test]
     fn upstream_needs_no_proxy_by_default() {
-        let u = Upstream::new("http://x/v1", "k", None, Duration::from_secs(1)).unwrap();
+        let u = Upstream::new(
+            "http://x/v1",
+            "k",
+            &ProxyConfig::default(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
         assert!(u.proxied.is_none());
     }
 
@@ -206,7 +225,10 @@ mod tests {
         let u = Upstream::new(
             "http://x/v1",
             "k",
-            Some("http://127.0.0.1:7890"),
+            &ProxyConfig {
+                url: "http://127.0.0.1:7890".into(),
+                ..Default::default()
+            },
             Duration::from_secs(1),
         )
         .unwrap();
@@ -214,9 +236,37 @@ mod tests {
     }
 
     #[test]
+    fn upstream_builds_socks_clients_with_credentials() {
+        for scheme in ["socks5", "socks5h"] {
+            let u = Upstream::new(
+                "http://x/v1",
+                "k",
+                &ProxyConfig {
+                    url: format!("{scheme}://127.0.0.1:1080"),
+                    username: "user".into(),
+                    password: "secret".into(),
+                    ..Default::default()
+                },
+                Duration::from_secs(1),
+            )
+            .unwrap();
+            assert!(u.proxied.is_some(), "{scheme} 应能建客户端");
+        }
+    }
+
+    #[test]
     fn bad_proxy_url_is_an_error() {
         assert!(
-            Upstream::new("http://x/v1", "k", Some("not a url"), Duration::from_secs(1)).is_err()
+            Upstream::new(
+                "http://x/v1",
+                "k",
+                &ProxyConfig {
+                    url: "not a url".into(),
+                    ..Default::default()
+                },
+                Duration::from_secs(1),
+            )
+            .is_err()
         );
     }
 }

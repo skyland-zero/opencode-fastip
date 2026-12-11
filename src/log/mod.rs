@@ -123,6 +123,8 @@ impl LogLine {
 pub struct LogBuffer {
     cap: usize,
     lines: VecDeque<LogLine>,
+    /// 每次增删都 +1；UI 用它跳过没有变化的全量快照克隆。
+    revision: u64,
 }
 
 impl LogBuffer {
@@ -130,7 +132,13 @@ impl LogBuffer {
         Self {
             cap: cap.max(1),
             lines: VecDeque::with_capacity(cap.min(1024)),
+            revision: 0,
         }
+    }
+
+    /// 缓冲内容的修改计数（筛选条件没变且它没变时，快照一定相同）。
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn push(&mut self, level: Level, action: Action, text: impl Into<String>) {
@@ -147,6 +155,7 @@ impl LogBuffer {
             action,
             text: text.into(),
         });
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// 按筛选条件取出（旧 → 新，便于直接当终端输出）。
@@ -165,6 +174,7 @@ impl LogBuffer {
 
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn len(&self) -> usize {

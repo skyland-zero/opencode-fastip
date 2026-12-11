@@ -20,6 +20,13 @@ debug = 0
 [profile.dev.build-override]
 debug = 0
 
+# 发布构建：去掉符号表、收紧 LTO/codegen 单元，降低安装包体积与加载时内存。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
+
 [dependencies]
 nsh-core = "0.9.0"
 nsh-base = "0.9.0"
@@ -38,7 +45,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 axum = "0.8"
 futures-util = "0.3"
 bytes = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-manual-roots-no-provider"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "socks", "rustls-tls-manual-roots-no-provider"] }
 
 # TLS 精测：ring 后端（不引 aws-lc-rs，免 cmake/nasm）
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

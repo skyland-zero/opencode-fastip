@@ -327,6 +327,13 @@ pub fn decision_log(d: &Decision) -> (Level, String) {
 
 // ---------------------------------------------------------------- 状态容器
 
+/// 接入页最近一次操作的可见反馈（成功/无变化/失败）。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProviderNotice {
+    pub ok: bool,
+    pub text: String,
+}
+
 /// 全部信号。
 #[derive(Clone)]
 pub struct AppState {
@@ -353,6 +360,8 @@ pub struct AppState {
     pub provider_options: Signal<Vec<ModelOption>>,
     /// 两个目标的现场状态（按 [`Target::ALL`] 顺序）。
     pub provider_status: Signal<Vec<TargetStatus>>,
+    /// 接入页最近一次「应用/撤销」的结果，直接显示在页面上。
+    pub provider_notice: Signal<Option<ProviderNotice>>,
     pub logs: Signal<Vec<LogLine>>,
     pub log_level: Signal<Option<Level>>,
     pub log_action: Signal<Option<Action>>,
@@ -397,6 +406,11 @@ pub struct AppState {
     /// 用量统计窗口。
     pub gateway_metrics_window: Signal<crate::gateway::metrics::UsageWindow>,
     buf: Stored<LogBuffer>,
+    /// 上次已同步的日志版本与筛选；都没变就不重建快照。
+    log_revision: Stored<u64>,
+    log_filter: Stored<(Option<Level>, Option<Action>)>,
+    /// 上次已同步的 metrics 写入版本。
+    gateway_metrics_version: Stored<u64>,
     next_probe_at: Stored<u64>,
     consecutive_bad: Stored<u32>,
     consecutive_better: Stored<u32>,
@@ -474,6 +488,7 @@ impl AppState {
             provider_models: signal(provider_models),
             provider_options: signal(provider_options),
             provider_status: signal(provider_status),
+            provider_notice: signal(None),
             logs: signal(Vec::new()),
             log_level: signal(None),
             log_action: signal(None),
@@ -504,6 +519,9 @@ impl AppState {
             gateway_metrics: signal(Vec::new()),
             gateway_metrics_window: signal(crate::gateway::metrics::UsageWindow::Last24h),
             buf: stored(LogBuffer::new(LOG_CAP)),
+            log_revision: stored(0),
+            log_filter: stored((None, None)),
+            gateway_metrics_version: stored(0),
             next_probe_at: stored(crate::log::now_ms() + 5_000),
             consecutive_bad: stored(0),
             consecutive_better: stored(0),
@@ -568,15 +586,23 @@ impl AppState {
         self.refresh_logs();
     }
 
-    /// 用当前筛选条件刷新快照。
+    /// 用当前筛选条件刷新快照（内容/筛选都没变时直接跳过）。
     pub fn refresh_logs(&self) {
         let level = self.log_level.get();
         let action = self.log_action.get();
+        let rev = self.buf.with(|b| b.revision());
+        let changed = self.log_revision.with(|r| *r != rev)
+            || self.log_filter.with(|f| *f != (level, action));
+        if !changed {
+            return;
+        }
         let next = self.buf.with(|b| b.filtered(level, action));
         if self.animates() && self.tab.get() == Tab::Logs {
             animate_layout(super::motion::list_animation());
         }
         self.logs.set(next);
+        self.log_revision.with(|r| *r = rev);
+        self.log_filter.with(|f| *f = (level, action));
     }
 
     /// 概览路由动画：只在概览页且允许动效时循环。
@@ -603,6 +629,11 @@ impl AppState {
         if self.tab.get() != Tab::Overview || !crate::gateway::started() {
             return;
         }
+        // 没有新 seq 就别每秒克隆整条事件队列。
+        let seen = self.route_seen.with(|s| *s);
+        if crate::gateway::route_seq() <= seen {
+            return;
+        }
         let mut next = crate::gateway::recent_routes();
         if next.is_empty() {
             return;
@@ -625,6 +656,10 @@ impl AppState {
         if self.tab.get() != Tab::Overview {
             return;
         }
+        let version = crate::gateway::metrics_version();
+        if version == self.gateway_metrics_version.with(|v| *v) {
+            return;
+        }
         let next = crate::gateway::recent_metrics();
         let changed = self.gateway_metrics.with(|cur| {
             cur.len() != next.len() || cur.last().map(|r| r.ts_ms) != next.last().map(|r| r.ts_ms)
@@ -632,6 +667,7 @@ impl AppState {
         if changed {
             self.gateway_metrics.set(next);
         }
+        self.gateway_metrics_version.with(|v| *v = version);
     }
 
     /// 新事件到来时发一个飞行包（固定槽位轮转）和一个 hub 脉冲。
@@ -1084,15 +1120,15 @@ impl AppState {
         let cfg = self.gateway.get();
         let all = self.provider_models.get();
         let settings = self.provider_settings();
-        match providers::apply(target, &cfg, &all, &settings) {
-            Ok(r) if r.unchanged => self.log(
+        let (level, ok, text) = match providers::apply(target, &cfg, &all, &settings) {
+            Ok(r) if r.unchanged => (
                 Level::Info,
-                Action::Provider,
+                true,
                 format!("{} 已经是最新的，没有变化", target.label()),
             ),
-            Ok(r) => self.log(
+            Ok(r) => (
                 Level::Apply,
-                Action::Provider,
+                true,
                 format!(
                     "接入 {} ✓ 供应商 {} · {} 个模型 · 写了 {} 个文件",
                     target.label(),
@@ -1101,12 +1137,15 @@ impl AppState {
                     r.written.len()
                 ),
             ),
-            Err(e) => self.log(
+            Err(e) => (
                 Level::Error,
-                Action::Provider,
+                false,
                 format!("接入 {} 失败: {e}", target.label()),
             ),
-        }
+        };
+        self.log(level, Action::Provider, text.clone());
+        self.provider_notice
+            .set(Some(ProviderNotice { ok, text }));
         self.refresh_provider_status();
     }
 
@@ -1116,7 +1155,11 @@ impl AppState {
         let plan = match providers::plan_undo(target) {
             Ok(p) => p,
             Err(e) => {
-                self.log(Level::Skip, Action::Provider, e);
+                self.log(Level::Skip, Action::Provider, e.clone());
+                self.provider_notice.set(Some(ProviderNotice {
+                    ok: false,
+                    text: e,
+                }));
                 return;
             }
         };
@@ -1158,13 +1201,15 @@ impl AppState {
         mode: providers::journal::ConflictMode,
     ) {
         use providers::journal::ConflictMode;
-        match providers::apply_undo(plan, mode) {
-            Ok(_) if mode == ConflictMode::Cancel => {
-                self.log(Level::Skip, Action::Provider, "撤销已取消")
-            }
-            Ok(r) => self.log(
+        let (level, ok, text) = match providers::apply_undo(plan, mode) {
+            Ok(_) if mode == ConflictMode::Cancel => (
+                Level::Skip,
+                true,
+                "撤销已取消".to_string(),
+            ),
+            Ok(r) => (
                 Level::Apply,
-                Action::Provider,
+                true,
                 format!(
                     "撤销 {} ✓ 恢复 {} 个文件（跳过 {}）",
                     target.label(),
@@ -1172,8 +1217,11 @@ impl AppState {
                     r.skipped
                 ),
             ),
-            Err(e) => self.log(Level::Error, Action::Provider, format!("撤销失败: {e}")),
-        }
+            Err(e) => (Level::Error, false, format!("撤销失败: {e}")),
+        };
+        self.log(level, Action::Provider, text.clone());
+        self.provider_notice
+            .set(Some(ProviderNotice { ok, text }));
         self.refresh_provider_status();
     }
 
@@ -1318,7 +1366,11 @@ impl AppState {
             .await
             .unwrap_or_default();
 
-            st.summary.set(Some(Summary::from_report(&report)));
+            // 一轮 Report 只摘要一次；日志文案先取出来，避免重复克隆 api/colo。
+            let summary = Summary::from_report(&report);
+            let colo_line = summary.colo_line();
+            let api_line = summary.api_line();
+            st.summary.set(Some(summary));
             st.api_rows.set(report.api.clone());
             if st.animates() && st.tab.get() == Tab::Ip {
                 animate_layout(super::motion::list_animation());
@@ -1352,16 +1404,8 @@ impl AppState {
             }
 
             st.log(Level::Info, Action::Probe, report_line(&report));
-            st.log(
-                Level::Info,
-                Action::Probe,
-                format!("机房分布 {}", Summary::from_report(&report).colo_line()),
-            );
-            st.log(
-                Level::Info,
-                Action::Probe,
-                Summary::from_report(&report).api_line(),
-            );
+            st.log(Level::Info, Action::Probe, format!("机房分布 {colo_line}"));
+            st.log(Level::Info, Action::Probe, api_line);
             if let Some(p) = proxy {
                 st.log(
                     Level::Skip,
@@ -1617,18 +1661,14 @@ impl AppState {
             return;
         }
         let base = cfg.upstream_base.clone();
-        let proxy = if cfg.proxy.url.trim().is_empty() {
-            None
-        } else {
-            Some(cfg.proxy.url.clone())
-        };
+        let proxy = cfg.proxy.clone();
         let timeout = std::time::Duration::from_secs(cfg.request_timeout_seconds.max(10));
         self.gateway_usage_loading.set(true);
         self.gateway_usage_error.set(None);
         let s = self.clone();
         spawn(async move {
             let result = async {
-                let up = crate::gateway::upstream::Upstream::new(&base, &key, proxy.as_deref(), timeout)
+                let up = crate::gateway::upstream::Upstream::new(&base, &key, &proxy, timeout)
                     .map_err(|e| e.to_string())?;
                 up.fetch_usage().await.map_err(|e| e.to_string())
             }

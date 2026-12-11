@@ -15,8 +15,10 @@ use crate::gateway::config::{GatewayConfig, GroupConfig};
 /// 弹窗要做什么（确定后执行）。
 #[derive(Clone, Copy)]
 pub enum PromptKind {
-    /// 改网关配置里的一个字段。
+    /// 改网关配置里的一个字段（不允许清空）。
     Gateway(fn(&mut GatewayConfig, String)),
+    /// 改网关配置里的可选字段（允许清空，如代理账号密码）。
+    GatewayOptional(fn(&mut GatewayConfig, String)),
     /// 给 hosts 增加一个目标域名。
     AddDomain,
     /// 给机房优选增加一个机房码。
@@ -66,11 +68,16 @@ fn submit(st: &AppState) {
     };
     let value = st.prompt_text.get().trim().to_string();
     st.prompt.set(None);
-    if value.is_empty() {
-        return;
-    }
     match p.action {
         PromptKind::Gateway(apply) => {
+            if value.is_empty() {
+                return;
+            }
+            let mut cfg = st.gateway.get();
+            apply(&mut cfg, value);
+            st.save_gateway(cfg);
+        }
+        PromptKind::GatewayOptional(apply) => {
             let mut cfg = st.gateway.get();
             apply(&mut cfg, value);
             st.save_gateway(cfg);

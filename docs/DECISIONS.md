@@ -625,8 +625,9 @@ UI 自动化测试改由 `nsh-testing::Headless` 在 Rust 侧完成（`examples/
 1. 网关启动后 `GatewayState` 会发布到全局槽；UI 保存 `gateway.json` 时通过
    `gateway::apply_config()` 直接替换运行中的 `config`，下一个请求按新配置选路。
 2. 立即生效的字段：路由组/成员顺序/启用状态、`routing`、`enabled_models`、
-   `proxy` 规则、`catalog_refresh_minutes`。上游 `base`/`key`/代理 URL/超时变化时
-   重建 `Upstream`（两个 reqwest Client）并原子替换，不改端口。
+   `proxy` 规则、`catalog_refresh_minutes`。上游 `base`/`key`/代理地址与凭据/超时变化时
+   重建 `Upstream`（两个 reqwest Client）并原子替换，不改端口；范围与例外因每个请求重读配置，
+   无需重建。代理支持 `http(s)://` 与 `socks5(h)://`，账号密码可用独立字段或写进 URL。
 3. 已绑定的 `listen` 与进程生命周期总开关 `enabled` 无法原地切换：`update_config`
    返回提示并保留运行时旧值，UI 日志显示“需重启应用生效”。
 4. 请求开始时 clone 一份配置与上游 client，单次请求内保持一致；正在进行的

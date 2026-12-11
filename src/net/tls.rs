@@ -6,7 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
@@ -110,14 +110,25 @@ impl std::fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
-/// 共享的 TLS 配置（根证书只建一次）。
+/// 共享的 TLS 配置（根证书只解析一次）。
+///
+/// 以前每次精测/API 探测都重建一次 `RootCertStore`（要解析 140 多张 webpki
+/// 根证书），既费 CPU 又留下瞬时分配。配置本身是只读且线程安全的，
+/// 全局缓存一份、按需 `Arc::clone` 即可。
+static CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+
 pub fn client_config() -> Arc<ClientConfig> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Arc::new(cfg)
+    CLIENT_CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(
+                ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
 }
 
 /// 连 `ip:443`，用 `sni` 做 SNI/Host/证书校验，发一条通用 HTTP 请求。

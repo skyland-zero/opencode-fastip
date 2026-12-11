@@ -103,27 +103,13 @@ pub fn plan(
         }
     }
 
-    // enabledModels 缺省 = 全部模型；这时写进去反而把范围限死，所以只在已非空时合并。
-    if settings.scoped_models
-        && let Some(arr) = sdoc.get("enabledModels").and_then(|v| v.as_array()).cloned()
-        && !arr.is_empty()
-    {
-        let prefix = format!("{provider}/");
-        let mut next: Vec<Value> = arr
+    // scoped models 完全由网关决定：清掉原来的全部条目（包括其它供应商的），
+    // 只写本次勾选的网关路由组与模型；关掉开关时保持原样。
+    if settings.scoped_models {
+        let next: Vec<Value> = selected
             .iter()
-            .filter(|v| {
-                !v.as_str()
-                    .map(|s| s.starts_with(&prefix))
-                    .unwrap_or(false)
-            })
-            .cloned()
+            .map(|m| Value::String(format!("{provider}/{}", m.id)))
             .collect();
-        for m in &selected {
-            let r = format!("{provider}/{}", m.id);
-            if !next.iter().any(|v| v.as_str() == Some(r.as_str())) {
-                next.push(Value::String(r));
-            }
-        }
         let before = sdoc.get("enabledModels").cloned();
         sdoc["enabledModels"] = Value::Array(next);
         touched.push(Touched {
@@ -327,38 +313,54 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(
-            enabled,
-            ["magpie/auto/x", "other/y", "laputa/group/free", "laputa/m1"]
-        );
+        assert_eq!(enabled, ["laputa/group/free", "laputa/m1"]);
 
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn scoped_models_are_left_alone_when_absent_or_empty() {
+    fn scoped_models_are_written_even_when_absent_or_empty() {
         let d = tmp("scoped");
         let paths = Paths {
             models: d.join("models.json"),
             settings: d.join("settings.json"),
         };
         let all = vec![model("group/free", true)];
+        let expected = json!(["laputa/group/free"]);
 
-        std::fs::write(&paths.settings, r#"{"enabledModels":[]}"#).unwrap();
-        let edits = plan(&paths, &gateway(), &all, &TargetSettings::default()).unwrap();
-        let s: Value = serde_json::from_str(&edits[1].after_text).unwrap();
-        assert_eq!(s["enabledModels"], json!([]));
-
-        std::fs::write(&paths.settings, r#"{}"#).unwrap();
-        let edits = plan(&paths, &gateway(), &all, &TargetSettings::default()).unwrap();
-        let s: Value = serde_json::from_str(&edits[1].after_text).unwrap();
-        assert!(s.get("enabledModels").is_none());
+        for before in [r#"{"enabledModels":[]}"#, r#"{}"#] {
+            std::fs::write(&paths.settings, before).unwrap();
+            let edits = plan(&paths, &gateway(), &all, &TargetSettings::default()).unwrap();
+            let s: Value = serde_json::from_str(&edits[1].after_text).unwrap();
+            assert_eq!(s["enabledModels"], expected);
+        }
 
         let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
-    fn stale_gateway_entries_are_replaced() {
+    fn scoped_models_switch_off_keeps_existing_entries() {
+        let d = tmp("scoped-off");
+        let paths = Paths {
+            models: d.join("models.json"),
+            settings: d.join("settings.json"),
+        };
+        std::fs::write(
+            &paths.settings,
+            r#"{"enabledModels":["magpie/auto/x"]}"#,
+        )
+        .unwrap();
+        let mut settings = TargetSettings::default();
+        settings.scoped_models = false;
+        let edits = plan(&paths, &gateway(), &[model("group/free", true)], &settings).unwrap();
+        let s: Value = serde_json::from_str(&edits[1].after_text).unwrap();
+        assert_eq!(s["enabledModels"], json!(["magpie/auto/x"]));
+
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn foreign_and_stale_entries_are_cleared() {
         let d = tmp("stale");
         let paths = Paths {
             models: d.join("models.json"),
@@ -372,7 +374,7 @@ mod tests {
         let all = vec![model("group/free", true)];
         let edits = plan(&paths, &gateway(), &all, &TargetSettings::default()).unwrap();
         let s: Value = serde_json::from_str(&edits[1].after_text).unwrap();
-        assert_eq!(s["enabledModels"], json!(["keep/me", "laputa/group/free"]));
+        assert_eq!(s["enabledModels"], json!(["laputa/group/free"]));
         let _ = std::fs::remove_dir_all(&d);
     }
 

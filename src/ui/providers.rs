@@ -316,7 +316,7 @@ fn options_group(st: AppState) -> View {
             ),
             w::row(
                 "pi 的 scoped models",
-                "enabledModels 非空时把网关模型全部并进去；缺省（=全部模型）时不动",
+                "开启时把 enabledModels 全部替换为网关勾选的路由组与模型；关闭则保持原样",
                 w::switch_pill(
                     move || {
                         s_scoped.provider_target.get() == Target::Pi
@@ -337,6 +337,7 @@ fn options_group(st: AppState) -> View {
 
 fn actions_group(st: AppState) -> View {
     let s_apply = st.clone();
+    let s_notice = st.clone();
     let s_undo = st;
     w::group(
         "操作",
@@ -351,6 +352,25 @@ fn actions_group(st: AppState) -> View {
                 "只撤自己写的字段；冲突时可跳过或整份恢复",
                 w::ghost_button("撤销").on_press(move || s_undo.undo_provider()),
             ),
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(move || match s_notice.provider_notice.get() {
+                        Some(n) => n.text,
+                        None => "点「应用」后，结果会显示在这里".to_string(),
+                    })
+                    .text_size(px(12.0))
+                    .text_color({
+                        let s = s_notice.clone();
+                        move || match s.provider_notice.get() {
+                            Some(n) if !n.ok => w::warning(),
+                            _ => theme().muted_foreground,
+                        }
+                    }),
+                ),
         ],
     )
 }

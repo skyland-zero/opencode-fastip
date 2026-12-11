@@ -42,28 +42,33 @@ pub(crate) fn publish_state(st: Arc<server::GatewayState>) {
     }
 }
 
-/// 最近路由事件（给 UI 读；网关未启动时为空）。
-pub fn recent_routes() -> Vec<server::RouteEvent> {
+/// 对运行中的状态读一次；网关未启动时给默认值。
+fn with_state<T: Default>(f: impl FnOnce(&server::GatewayState) -> T) -> T {
     let guard = match slot().lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
     };
-    guard
-        .as_ref()
-        .map(|s| s.recent_routes())
-        .unwrap_or_default()
+    guard.as_ref().map(|s| f(s.as_ref())).unwrap_or_default()
+}
+
+/// 最近路由事件（给 UI 读；网关未启动时为空）。
+pub fn recent_routes() -> Vec<server::RouteEvent> {
+    with_state(|s| s.recent_routes())
 }
 
 /// 最近 72 小时用量记录（给 UI 读；网关未启动时为空）。
 pub fn recent_metrics() -> Vec<metrics::UsageRecord> {
-    let guard = match slot().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    guard
-        .as_ref()
-        .map(|s| s.recent_metrics())
-        .unwrap_or_default()
+    with_state(|s| s.recent_metrics())
+}
+
+/// metrics 写入版本；与上次读到的值相同就无需再克隆全量快照。
+pub fn metrics_version() -> u64 {
+    with_state(|s| s.metrics_version())
+}
+
+/// 已分配的最大路由事件 seq；没变说明没有新事件需要同步。
+pub fn route_seq() -> u64 {
+    with_state(|s| s.route_seq())
 }
 
 /// 把新配置热更新进运行中的网关（组、成员顺序、路由、白名单、代理、上游客户端）。
