@@ -1,6 +1,6 @@
 # opencode-fastip
 
-Cloudflare 边缘 IP 优选工具：常驻托盘，定期探测，把 `opencode.ai` 钉到延迟最低的机房节点上。
+本地 LLM 网关（OpenCode Go 订阅的多协议路由）+ Cloudflare 边缘 IP 优选工具：网关随托盘启动常驻；IP 优选默认手动，开启「自动优选」后才定期探测并把 `opencode.ai` 钉到延迟最低的机房节点上（见 [D35](docs/DECISIONS.md#d35--网关优先自动优选默认关、启动不检测)）。
 
 **技术栈**：[Native Shell](https://nsh.dev) 0.9.0 + 纯 Rust（无 TSX / 无 QuickJS）· Windows
 
@@ -35,6 +35,8 @@ Cloudflare 边缘 IP 优选工具：常驻托盘，定期探测，把 `opencode.
 ```
 
 同时支持**手动**：随时点「立即检测」，看到结果再点「立即应用」。
+默认「自动优选」关闭：启动不自动检测，周期调度停摆，hosts 不会被自动改写；
+在优选页开启开关后，恢复启动检测 + 周期检测（守护模式下自动写 hosts）。
 
 提权 helper 只接受 `opencode.ai` 及其子域，安装在 `Program Files`；计划任务通过固定的
 `--work-dir` 写备份，请求方不能指定写入路径。详见 [D31](docs/DECISIONS.md#d31--提权-helper-的信任边界加固不强调整体提权)。
@@ -140,10 +142,11 @@ gh release create v0.2.0 `
 
 ## 网关（给 OpenCode Go 订阅做路由组）
 
-随托盘应用一起启动（没有单独的可执行文件），对客户端提供三种**原样转发**入口：
+随托盘应用一起启动（没有单独的可执行文件），对客户端提供三种入口：
 `GET /v1/models`、`POST /v1/chat/completions`、`POST /v1/responses`、
-`POST /v1/messages`（均含流式）。调用方用哪种格式，就转发到上游同协议；
-`protocol_priority` 只影响 `/v1/models` 里的展示，不决定转发路径（见 [D27](docs/DECISIONS.md#d27--多入口原样转发调用方选格式网关不猜协议)）。配置在
+`POST /v1/messages`（均含流式）。模型原生支持入口协议时原样转发，否则经网关做协议转换
+（chat ↔ responses/messages 直译，responses ↔ messages 经 chat 两跳，见 [D34](docs/DECISIONS.md#d34--responses--messages-经-chat-中转两跳互转)）；
+`protocol_priority` 决定跨协议转换时选哪个上游原生协议。配置在
 `%LOCALAPPDATA%\opencode-fastip\gateway.json`：
 
 ```json

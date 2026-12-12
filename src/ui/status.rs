@@ -470,9 +470,22 @@ fn row(sample: Sample, current_ip: Option<String>) -> impl IntoElement {
 fn probe_section(st: AppState) -> View {
     let s = st.clone();
     let s2 = st.clone();
+    let s_auto = st.clone();
     w::group(
         "检测",
         vec![
+            w::row("自动优选", "启动时先检测一轮，并按周期持续检测、自动更新 hosts；关闭时仅手动检测", {
+                let s8 = s_auto.clone();
+                let on = {
+                    let s9 = s_auto.clone();
+                    move || s9.config.get().auto_probe
+                };
+                w::switch_pill(on, st.animates(), move || {
+                    let mut cfg = s8.config.get();
+                    cfg.auto_probe = !cfg.auto_probe;
+                    s8.save_config(cfg);
+                })
+            }),
             w::row("检测周期", "自动检测并应用的间隔", {
                 let s3 = s2.clone();
                 nsh_base::toggle_group()

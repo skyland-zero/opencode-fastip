@@ -163,6 +163,7 @@ fn kpi_strip(st: AppState) -> View {
                             match s.phase.get() {
                                 Phase::Paused => format!("已暂停 · 剩余 {}", fmt_mmss(left)),
                                 Phase::Probing | Phase::Applying => "进行中…".to_string(),
+                                _ if !s.config.get().auto_probe => "自动优选关闭 · 手动检测".to_string(),
                                 _ => format!("下次检测 {}", fmt_mmss(left)),
                             }
                         })

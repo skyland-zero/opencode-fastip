@@ -29,6 +29,9 @@ pub struct Config {
     pub interval_minutes: u32,
     /// 守护模式：决策通过后自动应用，不再询问。
     pub guard_mode: bool,
+    /// 自动优选：开启后启动时先测一轮，此后按间隔周期检测（守护模式下自动写 hosts）。
+    /// 关闭（默认）时启动不检测、也不调度周期检测，只有手动点「检测」才跑，应用重心在网关。
+    pub auto_probe: bool,
     /// 机房优先级（有序）。空表示不限机房。
     pub colos: Vec<String>,
     /// 自定义网段（空表示用内置 15 段）。
@@ -91,6 +94,7 @@ impl Default for Config {
             hosts_entries: DEFAULT_HOSTS_ENTRIES.iter().map(|s| s.to_string()).collect(),
             interval_minutes: 30,
             guard_mode: true,
+            auto_probe: false,
             colos: DEFAULT_COLOS.iter().map(|s| s.to_string()).collect(),
             custom_ranges: Vec::new(),
             custom_ips: Vec::new(),
@@ -287,6 +291,7 @@ mod tests {
         assert_eq!(c.colos, vec!["SIN", "NRT", "HKG", "TPE", "ICN"]);
         assert_eq!(c.fine_top_k, 64);
         assert!(c.guard_mode);
+        assert!(!c.auto_probe, "自动优选默认关：网关优先，启动不检测、不自动改 hosts");
         assert!(c.confirm_before_apply);
         assert!(c.ui_animations, "动效默认开");
         assert_eq!(c.probe_rounds, 3);

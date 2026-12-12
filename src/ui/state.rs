@@ -26,23 +26,24 @@ pub const LOG_CAP: usize = 500;
 
 // ---------------------------------------------------------------- 视图枚举
 
-/// 顶部导航的五段视图。
+/// 顶部导航的六段视图。顺序按「网关优先」排：先配网关、再接入客户端，
+/// 优选（hosts 改写）退到后面且默认手动。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
-    Overview,
-    Ip,
     Gateway,
     Providers,
+    Overview,
+    Ip,
     Logs,
     Settings,
 }
 
 impl Tab {
     pub const ALL: [Self; 6] = [
-        Self::Overview,
-        Self::Ip,
         Self::Gateway,
         Self::Providers,
+        Self::Overview,
+        Self::Ip,
         Self::Logs,
         Self::Settings,
     ];
@@ -479,7 +480,7 @@ impl AppState {
         let provider_status = providers::status_all(&gateway);
 
         let s = Self {
-            tab: signal(Tab::Overview),
+            tab: signal(Tab::Gateway),
             phase: signal(Phase::Idle),
             current: signal(current),
             candidates: signal(Vec::new()),
@@ -498,7 +499,11 @@ impl AppState {
             logs: signal(Vec::new()),
             log_level: signal(None),
             log_action: signal(None),
-            countdown: signal(cfg.interval_minutes.saturating_mul(60).max(60)),
+            countdown: signal(if cfg.auto_probe {
+                cfg.interval_minutes.saturating_mul(60).max(60)
+            } else {
+                0
+            }),
             pause: signal(PauseUntil::None),
             task_ready: signal(elevate::task_status().is_ready()),
             last_error: signal(None),
@@ -529,7 +534,9 @@ impl AppState {
             log_revision: stored(0),
             log_filter: stored((None, None)),
             gateway_metrics_version: stored(0),
-            next_probe_at: stored(crate::log::now_ms() + 5_000),
+            // 自动优选开启才排首次检测（5 秒后跑第一轮，与旧行为一致）；
+            // 关闭时先放哨兵值，tick 直接跳过调度，倒计时显示 0。
+            next_probe_at: stored(initial_next_probe_at(cfg.auto_probe, crate::log::now_ms())),
             consecutive_bad: stored(0),
             consecutive_better: stored(0),
             better_ip: stored(None),
@@ -587,6 +594,13 @@ impl AppState {
                 Level::Info,
                 Action::System,
                 format!("hosts 当前绑定 {}", c.ip),
+            );
+        }
+        if !cfg.auto_probe {
+            s.log(
+                Level::Info,
+                Action::System,
+                "自动优选关闭：启动不自动检测、不更新 hosts（优选页可开启）",
             );
         }
         s.sync_route_anim();
@@ -815,9 +829,31 @@ impl AppState {
                 format!("已修正越界字段: {}", fixed.join(", ")),
             );
         }
+        let was_auto = self.config.get().auto_probe;
+        let is_auto = cfg.auto_probe;
         self.config.set(cfg);
-        // 改间隔要立刻重排下一轮：只改 countdown 显示会被 tick 每秒算回旧的 next_probe_at。
-        self.schedule_next();
+        if is_auto && !was_auto {
+            // 自动优选从关到开：不等完整周期，1 秒后先测一轮（和首次启动开着时的节奏一致）。
+            self.next_probe_at
+                .with(|t| *t = crate::log::now_ms() + 1_000);
+            self.countdown.set(1);
+            self.log(
+                Level::Info,
+                Action::Config,
+                "自动优选已开启，1 秒后开始首次检测",
+            );
+        } else {
+            // 改间隔要立刻重排下一轮：只改 countdown 显示会被 tick 每秒算回旧的 next_probe_at。
+            // 自动优选关着时 schedule_next 只做停摆（哨兵值），不会误排检测。
+            self.schedule_next();
+            if !is_auto && was_auto {
+                self.log(
+                    Level::Info,
+                    Action::Config,
+                    "自动优选已关闭，不再自动检测或更新 hosts（仍可手动检测）",
+                );
+            }
+        }
         self.log(Level::Info, Action::Config, "配置已保存");
     }
 
@@ -1740,6 +1776,13 @@ impl AppState {
     // ------------------------------------------------------------ 定时
 
     pub fn schedule_next(&self) {
+        if !self.config.get().auto_probe {
+            // 关着就停摆：哨兵值 + 倒计时归零。手动检测完成后也会走到这里，
+            // 不会因为点过一次检测就悄悄打开周期调度。
+            self.next_probe_at.with(|t| *t = u64::MAX);
+            self.countdown.set(0);
+            return;
+        }
         let secs = self.config.get().interval_minutes.saturating_mul(60);
         self.next_probe_at
             .with(|t| *t = crate::log::now_ms() + secs as u64 * 1000);
@@ -1778,6 +1821,11 @@ impl AppState {
             return;
         }
 
+        if !self.config.get().auto_probe {
+            // 自动优选关闭：停摆期间 tick 只做上面的同步类工作，不算倒计时、不触发检测。
+            self.countdown.set(0);
+            return;
+        }
         let next = self.next_probe_at.with(|t| *t);
         let left = (next.saturating_sub(now) / 1000) as u32;
         self.countdown.set(left);
@@ -1813,6 +1861,16 @@ impl AppState {
     }
 }
 
+/// 启动时首次检测的时刻：开头时优选立刻排一轮（给 UI 让出起步时间），关着停摆。
+/// 哨兵值 `u64::MAX` 表示不调度（tick 的自动开关联着时直接跳过，不止靠它）。
+fn initial_next_probe_at(auto_probe: bool, now_ms: u64) -> u64 {
+    if auto_probe {
+        now_ms + 5_000
+    } else {
+        u64::MAX
+    }
+}
+
 /// `762 候选 → 可达 283 → 精测 64 → 合格 9（粗筛 187ms / 精测 10.0s）`
 pub fn report_line(r: &Report) -> String {
     format!(
@@ -1837,6 +1895,12 @@ mod tests {
         assert_eq!(fmt_mmss(95), "1:35");
         assert_eq!(fmt_mmss(1800), "30:00");
         assert_eq!(fmt_mmss(3725), "1:02:05");
+    }
+
+    #[test]
+    fn initial_schedule_follows_auto_probe_switch() {
+        assert_eq!(initial_next_probe_at(true, 1_000_000), 1_005_000);
+        assert_eq!(initial_next_probe_at(false, 1_000_000), u64::MAX);
     }
 
     #[test]
@@ -2020,6 +2084,7 @@ mod tests {
     #[test]
     fn tab_labels() {
         let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, vec!["概览", "优选", "网关", "接入", "日志", "设置"]);
+        // 网关优先顺序（见 D35）
+        assert_eq!(labels, vec!["网关", "接入", "概览", "优选", "日志", "设置"]);
     }
 }
