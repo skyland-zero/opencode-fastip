@@ -154,9 +154,11 @@ fn gateway_group(st: AppState) -> View {
                 "启用网关",
                 "本机 OpenAI 兼容入口，关闭后下游请求不会转发",
                 {
+                    // 绑真实运行状态而不是配置里的 enabled：没 key/绑定失败时
+                    // 配置是开的、网关却没起来，绑 enabled 会显示假开。
                     let on = {
                         let s = s_on.clone();
-                        move || s.gateway.get().enabled
+                        move || s.gateway_running.get()
                     };
                     w::switch_pill(on, st.animates(), move || {
                         let mut cfg = s_on.gateway.get();

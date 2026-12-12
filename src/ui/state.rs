@@ -351,6 +351,9 @@ pub struct AppState {
     pub config: Signal<Config>,
     /// 网关配置（`gateway.json`）。
     pub gateway: Signal<GatewayConfig>,
+    /// 网关真实运行状态（由 tick 从 `gateway::started()` 同步）。
+    /// 开关绑这个、不是绑配置里的 `enabled`——没 key、绑定失败时两者会不一致。
+    pub gateway_running: Signal<bool>,
     /// 接入设置（`integration.json`）。
     pub integration: Signal<IntegrationSettings>,
     /// 当前查看的接入目标。
@@ -490,6 +493,7 @@ impl AppState {
             proxy: signal(None),
             config: signal(cfg.clone()),
             gateway: signal(gateway),
+            gateway_running: signal(false),
             integration: signal(IntegrationSettings::load_or_create()),
             provider_target: signal(Target::Pi),
             provider_models: signal(provider_models),
@@ -909,11 +913,20 @@ impl AppState {
             );
         }
         let running = crate::gateway::started();
+        let is_enabled = cfg.enabled;
         self.gateway.set(cfg.clone());
         self.refresh_provider_models();
         self.refresh_provider_status();
         self.sync_route_events();
         self.log(Level::Info, Action::Config, "网关配置已保存");
+        if running && !is_enabled {
+            // 开关关：真的停掉运行中的网关（以前是热更新把 enabled 回滚，
+            // 界面显示关、网关却还在跑，两边不一致）。
+            crate::gateway::stop_gateway();
+            self.gateway_running.set(false);
+            self.log(Level::Info, Action::Config, "网关已停止");
+            return;
+        }
         if running {
             match crate::gateway::apply_config(cfg) {
                 Ok(notes) => {
@@ -930,20 +943,23 @@ impl AppState {
             }
             return;
         }
-        crate::gateway::start_default();
-        self.log(
-            if crate::gateway::started() {
-                Level::Info
-            } else {
-                Level::Skip
-            },
-            Action::Config,
-            if crate::gateway::started() {
-                "网关已启动"
-            } else {
-                "网关未启动（开关关闭或未填 key）"
-            },
-        );
+        if is_enabled {
+            crate::gateway::start_default();
+            self.gateway_running.set(crate::gateway::started());
+            self.log(
+                if crate::gateway::started() {
+                    Level::Info
+                } else {
+                    Level::Skip
+                },
+                Action::Config,
+                if crate::gateway::started() {
+                    "网关已启动"
+                } else {
+                    "网关未启动（未填 key 或监听被占用等，详见日志）"
+                },
+            );
+        }
     }
 
     // ------------------------------------------------------------ 接入
@@ -1791,6 +1807,11 @@ impl AppState {
 
     /// 每秒调用一次。
     pub fn tick(&self) {
+        // 网关线程自己启停/退出时 started() 会变，同步到信号让开关跟随真实状态。
+        let running = crate::gateway::started();
+        if self.gateway_running.get() != running {
+            self.gateway_running.set(running);
+        }
         if self.toast.get().is_some() && crate::log::now_ms() >= self.toast_until.with(|t| *t)
         {
             self.toast.set(None);

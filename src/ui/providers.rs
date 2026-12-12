@@ -93,10 +93,10 @@ fn target_card(st: AppState) -> View {
                     )),
             )
             .child(w::footnote(move || {
-                let gateway = if s_note.gateway.get().enabled {
-                    "网关已启用"
+                let gateway = if s_note.gateway_running.get() {
+                    "网关已启动"
                 } else {
-                    "网关未启用"
+                    "网关未启动"
                 };
                 let status = s_note.provider_status_of(s_note.provider_target.get());
                 match status.applied {

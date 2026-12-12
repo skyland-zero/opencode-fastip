@@ -21,10 +21,28 @@ pub mod upstream;
 pub mod usage;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static STATE: OnceLock<Mutex<Option<Arc<server::GatewayState>>>> = OnceLock::new();
+/// 运行中网关线程的回收句柄（中止句柄 + 线程句柄），停止时用。
+static RUNTIME: OnceLock<Mutex<Option<(tokio::task::AbortHandle, std::thread::JoinHandle<()>)>>> =
+    OnceLock::new();
+/// 串行化启停：快速连点开关时后一个操作必须等前一个的线程真正退出再开始，
+/// 否则旧线程还没死、新线程就因 CAS 失败被拒，状态会卡在错误的一侧。
+static LIFECYCLE: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lifecycle_lock() -> MutexGuard<'static, ()> {
+    let m = LIFECYCLE.get_or_init(|| Mutex::new(()));
+    match m.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    }
+}
+
+fn runtime_slot() -> &'static Mutex<Option<(tokio::task::AbortHandle, std::thread::JoinHandle<()>)>> {
+    RUNTIME.get_or_init(|| Mutex::new(None))
+}
 
 /// 网关是否已经在本进程里启动过（或正在启动）。
 pub fn started() -> bool {
@@ -92,6 +110,7 @@ pub fn apply_config(cfg: config::GatewayConfig) -> Result<Vec<String>, String> {
 
 /// 在后台线程里启动网关（应用启动时调用一次；重复调用无副作用）。
 pub fn start_default() {
+    let _guard = lifecycle_lock();
     let mut cfg = config::GatewayConfig::load_or_create();
     if !cfg.enabled {
         return;
@@ -101,12 +120,37 @@ pub fn start_default() {
         log::warn!("网关未启动：gateway.json 里没有 upstream_key");
         return;
     }
+    start_with_config(cfg);
+}
+
+/// 停止运行中的网关并回收线程（开关从开到关时调用）；没在跑时无副作用。
+/// 同步等待线程退出，返回后端口已释放，可以立刻再启动。
+pub fn stop_gateway() {
+    let _guard = lifecycle_lock();
+    let taken = {
+        let mut slot = match runtime_slot().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        slot.take()
+    };
+    let Some((abort, join)) = taken else {
+        STARTED.store(false, Ordering::SeqCst);
+        return;
+    };
+    abort.abort();
+    let _ = join.join();
+    STARTED.store(false, Ordering::SeqCst);
+}
+
+fn start_with_config(cfg: config::GatewayConfig) {
     if STARTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
     }
+    let (abort_tx, abort_rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("gateway".into())
         .spawn(move || {
@@ -124,13 +168,42 @@ pub fn start_default() {
                     return;
                 }
             };
-            if let Err(e) = rt.block_on(server::serve(cfg)) {
-                log::error!("网关退出: {e}");
-                STARTED.store(false, Ordering::SeqCst);
+            rt.block_on(async move {
+                let task = tokio::spawn(server::serve(cfg));
+                let _ = abort_tx.send(task.abort_handle());
+                match task.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log::error!("网关退出: {e}"),
+                    Err(_) => log::info!("网关已停止"),
+                }
+            });
+            // 清掉状态槽：停掉或启动失败后，UI 不该再读到旧状态的路由事件/指标。
+            match slot().lock() {
+                Ok(mut g) => *g = None,
+                Err(p) => *p.into_inner() = None,
             }
+            STARTED.store(false, Ordering::SeqCst);
         });
-    if let Err(e) = spawned {
-        log::error!("网关线程启动失败: {e}");
-        STARTED.store(false, Ordering::SeqCst);
+    match spawned {
+        Ok(join) => {
+            // 中止句柄在线程 spawn 服务任务后立刻回送；收不到说明线程中途退出。
+            match abort_rx.recv() {
+                Ok(abort) => {
+                    let mut slot = match runtime_slot().lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    *slot = Some((abort, join));
+                }
+                Err(_) => {
+                    let _ = join.join();
+                    STARTED.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+        Err(e) => {
+            log::error!("网关线程启动失败: {e}");
+            STARTED.store(false, Ordering::SeqCst);
+        }
     }
 }
