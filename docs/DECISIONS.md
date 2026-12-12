@@ -646,3 +646,33 @@ UI 自动化测试改由 `nsh-testing::Headless` 在 Rust 侧完成（`examples/
 | 保存后重启整个应用 | 中断流式请求，且用户没有预期 |
 | 监听 `gateway.json` 自动 reload | 多一个线程和去抖；UI 保存路径已经知道新配置，直接推送更简单 |
 | 热更新时连 `listen` 一起换 | 需要重建 listener 与 axum 服务，收益低、状态复杂 |
+
+---
+
+## D34 · responses ↔ messages 经 chat 中转两跳互转
+
+**结论**
+1. chat 与另两种协议的四条直译路径补齐之后，responses ↔ messages 不另写直译器，
+   改经 chat-completions 做中转枢纽：请求串联 `responses_to_chat → chat_to_messages`
+   （反向同理），非流式响应串联对应的响应转换函数，SSE 用两段 `SseState` 串联
+   （第一跳状态机在本机、第二跳在 `hop2` 槽里）。
+2. `can_translate` 扩到全部六对后，`pick_upstream_protocol` 与 `/v1/models` 的端点
+   列表随之把跨协议成员算作可用：Responses 入口能命中只支持 messages 的模型，
+   反之亦然，不再按入口协议一刀切过滤。
+3. `finish_sse` 的两跳收尾有固定顺序：先让第一跳把残余事件与终止信号（如 `[DONE]`）
+   冲出来，再喂进第二跳，最后第二跳自己收尾；顺序反了会丢终态或重复发。
+4. 代价是叠加两跳的有损映射：reasoning/thinking 等字段在某一跳被丢弃，
+   usage 靠中间的 chat chunk 传递（messages 的 input_tokens 经 `message_start`
+   在第一跳状态机里暂存，`message_delta` 带出）。形状与事件语义最终一致。
+
+**理由**
+- 四条直译路径已经覆盖各自字段映射的难处；枢纽方案只需串联，边际成本最低，
+  新增字段映射只改一处、六对全受益。
+- SSE 两段状态机串联是机械拼接，第一跳的终止信号（`[DONE]` / 完成事件）天然
+  就是第二跳的输入事件，不需要新发明对齐规则。
+
+**否决**
+| 方案 | 理由 |
+|---|---|
+| 为 responses ↔ messages 各写一套直译状态机 | 与 chat 路径重复实现同一批字段映射，长期容易漂移 |
+| 继续不支持、按入口协议过滤成员 | 混合组里 Responses 客户端用不了 messages-only 模型，反之亦然，用户侧只看到莫名其妙的「没有可用模型」 |

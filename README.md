@@ -179,9 +179,9 @@ gh release create v0.2.0 `
   会直接替换内存里的配置，下一个请求即生效；只有 `listen` 与总开关 `enabled` 仍需重启应用。
 - **选路**：`order`、`free`、`free-cheap`、`expiring`、`cheap`、`rotate`、`weight`、`manual` 已实现；
   `smart`/`fast` 暂按 `order`。首选不可用（429/5xx/403）时自动换下一个成员。
-- **协议**：每个模型按 `protocol_priority` 选它支持的第一个协议转发（以目录里的 `api`
-  base_url 为准；没有协议信息时用 `chat-completions`）。请求体按客户端发来的形状原样转发，
-  **不做协议转换**（chat ↔ responses / messages，见 `docs/DECISIONS.md` D20）。
+- **协议**：模型原生支持下游入口协议时直通；否则按 `protocol_priority` 在模型支持的协议里
+  选第一个可转换的上游协议，经网关做最小映射转换（chat ↔ responses、chat ↔ messages 直译，
+  responses ↔ messages 经 chat 两跳中转，见 `docs/DECISIONS.md` D34）。图片、thinking 等字段不保证保真。
 - 客户端（opencode）把 provider 的 `baseURL` 指向 `http://127.0.0.1:8787/v1`，
   provider id 用 `provider` 字段的值（默认 `laputa`），模型填 `laputa/free`、`laputa/deepseek-flash` 或上游模型 id。
 

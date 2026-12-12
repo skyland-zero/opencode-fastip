@@ -3,10 +3,16 @@
 //! 目标不是覆盖所有字段，而是让混合协议路由组可用：同一个下游客户端
 //! （常见是 chat-completions）可以命中只支持 responses/messages 的成员。
 //! 同协议时不经过这里（直通）。
+//!
+//! responses <-> messages 没有直译：经 chat-completions 做中转枢纽两跳
+//! （请求与非流式响应直接串联已有的转换函数；SSE 是两段状态机串联）。
+//! 两跳会叠加两次有损映射的字段丢失，但形状与事件语义最终一致。
 
 use serde_json::{json, Value};
 
 /// 网关支持做转换的下游/上游协议对。
+///
+/// 四条是与 chat 的直译；responses <-> messages 经 chat 中转（两跳）。
 pub fn can_translate(from: &str, to: &str) -> bool {
     matches!(
         (from, to),
@@ -14,8 +20,18 @@ pub fn can_translate(from: &str, to: &str) -> bool {
             | ("responses", "chat-completions")
             | ("chat-completions", "messages")
             | ("messages", "chat-completions")
+            | ("responses", "messages")
+            | ("messages", "responses")
     )
 }
+
+/// 这对协议没有直译、需要经 chat-completions 中转两跳吗？
+fn is_hub_pair(from: &str, to: &str) -> bool {
+    matches!((from, to), ("responses", "messages") | ("messages", "responses"))
+}
+
+/// 中转枢纽协议。
+const HUB_PROTOCOL: &str = "chat-completions";
 
 /// 为成员挑一个上游协议：优先原生直通，否则选第一个可转换目标。
 pub fn pick_upstream_protocol(
@@ -61,6 +77,15 @@ pub fn translate_request(from: &str, to: &str, body: &Value) -> Result<Value, St
         ("responses", "chat-completions") => responses_to_chat(body),
         ("chat-completions", "messages") => chat_to_messages(body),
         ("messages", "chat-completions") => messages_to_chat(body),
+        // 两跳：responses -> chat -> messages（反向同理）。
+        ("responses", "messages") => {
+            let chat = responses_to_chat(body)?;
+            chat_to_messages(&chat)
+        }
+        ("messages", "responses") => {
+            let chat = messages_to_chat(body)?;
+            chat_to_responses(&chat)
+        }
         _ => Err(format!("不支持的协议转换: {from} -> {to}")),
     }
 }
@@ -75,6 +100,14 @@ pub fn translate_response_json(from: &str, to: &str, body: &Value) -> Result<Val
         ("chat-completions", "responses") => chat_resp_to_responses(body),
         ("messages", "chat-completions") => messages_resp_to_chat(body),
         ("chat-completions", "messages") => chat_resp_to_messages(body),
+        ("responses", "messages") => {
+            let chat = responses_resp_to_chat(body)?;
+            chat_resp_to_messages(&chat)
+        }
+        ("messages", "responses") => {
+            let chat = messages_resp_to_chat(body)?;
+            chat_resp_to_responses(&chat)
+        }
         _ => Err(format!("不支持的响应协议转换: {from} -> {to}")),
     }
 }
@@ -89,6 +122,13 @@ pub fn translate_sse_chunk(
 ) -> Vec<u8> {
     if from == to {
         return chunk.to_vec();
+    }
+    // 两跳：第一跳在本状态机里把上游事件译成 chat 的 SSE 字节，
+    // 第二跳状态机再译成下游协议。chat chunk 是两边都懂的中间形状。
+    if is_hub_pair(from, to) {
+        let mid = translate_sse_chunk(from, HUB_PROTOCOL, buf, chunk);
+        let hop2 = buf.hop2.get_or_insert_with(|| Box::new(SseState::default()));
+        return translate_sse_chunk(HUB_PROTOCOL, to, hop2, &mid);
     }
     buf.push(chunk);
     let mut out = Vec::new();
@@ -140,6 +180,9 @@ pub struct SseState {
     pub input_tokens: u64,
     /// 跨 chunk 切断的 UTF-8 尾巴。
     pending_bytes: Vec<u8>,
+    /// 两跳转换（responses <-> messages 经 chat）时，第二跳的状态机。
+    /// 本地字段管第一跳（上游协议 -> chat），hop2 管第二跳（chat -> 下游协议）。
+    hop2: Option<Box<SseState>>,
 }
 
 impl SseState {
@@ -811,6 +854,18 @@ fn chat_event_to_messages(st: &mut SseState, v: &Value) -> Vec<String> {
 pub fn finish_sse(from: &str, to: &str, st: &mut SseState) -> Vec<u8> {
     if from == to {
         return Vec::new();
+    }
+    // 两跳收尾：先让第一跳吐完（残余事件 + 终止合成，如 [DONE]），
+    // 把这段中间字节喂进第二跳，再让第二跳自己收尾。顺序不能反。
+    if is_hub_pair(from, to) {
+        let mid = finish_sse(from, HUB_PROTOCOL, st);
+        let mut out = {
+            let hop2 = st.hop2.get_or_insert_with(|| Box::new(SseState::default()));
+            translate_sse_chunk(HUB_PROTOCOL, to, hop2, &mid)
+        };
+        let hop2 = st.hop2.as_mut().expect("刚插入的 hop2");
+        out.extend(finish_sse(HUB_PROTOCOL, to, hop2));
+        return out;
     }
     st.flush_pending();
     let mut lines: Vec<String> = Vec::new();
@@ -1654,5 +1709,162 @@ mod tests {
         );
         let joined = out.join("\n");
         assert!(joined.contains("\"finish_reason\":\"length\""), "{joined}");
+    }
+
+    // ---- responses <-> messages 两跳（经 chat 中转）----
+
+    #[test]
+    fn hub_pairs_are_translatable_and_pickable() {
+        assert!(can_translate("responses", "messages"));
+        assert!(can_translate("messages", "responses"));
+        let only_messages =
+            pick_upstream_protocol(|p| p == "messages", "responses", "", &[]);
+        assert_eq!(only_messages.as_deref(), Some("messages"));
+        let only_responses =
+            pick_upstream_protocol(|p| p == "responses", "messages", "", &[]);
+        assert_eq!(only_responses.as_deref(), Some("responses"));
+    }
+
+    #[test]
+    fn request_responses_to_messages_via_chat() {
+        let req = json!({
+            "model":"m","stream":false,"max_output_tokens":99,
+            "instructions":"be helpful",
+            "input":[
+                {"role":"user","content":[{"type":"input_text","text":"hi"}]},
+                {"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{\"city\":\"SF\"}"},
+                {"type":"function_call_output","call_id":"c1","output":"sunny"}
+            ],
+            "tools":[{"type":"function","name":"get_weather","description":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]
+        });
+        let out = translate_request("responses", "messages", &req).unwrap();
+        assert_eq!(out["system"], "be helpful");
+        assert_eq!(out["max_tokens"], 99);
+        assert_eq!(out["messages"][0]["content"], "hi");
+        // function_call -> tool_use，function_call_output -> tool_result，两跳后都活着
+        let joined = out["messages"].to_string();
+        assert!(joined.contains("tool_use"), "{joined}");
+        assert!(joined.contains("tool_result"), "{joined}");
+        assert_eq!(out["tools"][0]["name"], "get_weather");
+        assert!(out["tools"][0]["input_schema"].is_object());
+    }
+
+    #[test]
+    fn request_messages_to_responses_via_chat() {
+        let req = json!({
+            "model":"m","stream":false,"max_tokens":55,
+            "system":"be helpful",
+            "messages":[{"role":"user","content":"hi"}],
+            "tools":[{"name":"get_weather","description":"weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]
+        });
+        let out = translate_request("messages", "responses", &req).unwrap();
+        assert_eq!(out["instructions"], "be helpful");
+        assert_eq!(out["max_output_tokens"], 55);
+        assert_eq!(out["input"][0]["content"][0]["text"], "hi");
+        assert_eq!(out["tools"][0]["name"], "get_weather");
+        assert!(out["tools"][0]["parameters"].is_object());
+    }
+
+    #[test]
+    fn response_responses_to_messages_via_chat() {
+        let body = json!({
+            "id":"resp_1","model":"m","status":"completed",
+            "output":[
+                {"type":"message","content":[{"type":"output_text","text":"pong"}]},
+                {"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{\"city\":\"SF\"}"}
+            ],
+            "usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12}
+        });
+        let out = translate_response_json("responses", "messages", &body).unwrap();
+        assert_eq!(out["type"], "message");
+        assert_eq!(out["content"][0]["text"], "pong");
+        assert_eq!(out["content"][1]["type"], "tool_use");
+        assert_eq!(out["content"][1]["input"]["city"], "SF");
+        assert_eq!(out["stop_reason"], "tool_use");
+        assert_eq!(out["usage"]["input_tokens"], 9);
+        assert_eq!(out["usage"]["output_tokens"], 3);
+    }
+
+    #[test]
+    fn response_messages_to_responses_via_chat() {
+        let body = json!({
+            "id":"msg_1","model":"m","type":"message","role":"assistant",
+            "content":[{"type":"text","text":"pong"}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":9,"output_tokens":3}
+        });
+        let out = translate_response_json("messages", "responses", &body).unwrap();
+        assert_eq!(out["object"], "response");
+        assert_eq!(out["output"][0]["content"][0]["text"], "pong");
+        assert_eq!(out["usage"]["input_tokens"], 9);
+        assert_eq!(out["usage"]["output_tokens"], 3);
+    }
+
+    #[test]
+    fn sse_messages_to_responses_via_chat() {
+        let mut st = SseState::default();
+        let chunks = [
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"pong\"}}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":3}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ];
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend(translate_sse_chunk("messages", "responses", &mut st, c.as_bytes()));
+        }
+        out.extend(finish_sse("messages", "responses", &mut st));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("response.created"), "{text}");
+        assert!(text.contains("\"delta\":\"pong\""), "{text}");
+        assert!(text.contains("response.completed"), "{text}");
+        assert!(text.contains("\"input_tokens\":9"), "usage 输入 token 应从 message_start 带过来: {text}");
+        assert!(text.contains("[DONE]"), "{text}");
+        assert!(!text.contains("content_block_delta"), "下游不该出现 anthropic 事件名: {text}");
+    }
+
+    #[test]
+    fn sse_responses_to_messages_via_chat() {
+        let mut st = SseState::default();
+        let chunks = [
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"m\",\"created_at\":1}}\n\n",
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"pong\"}\n\n",
+            "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"call_id\":\"call_1\",\"delta\":\"{\\\"city\\\":\\\"SF\\\"}\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"m\",\"status\":\"completed\",\"output\":[{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"SF\\\"}\"}],\"usage\":{\"input_tokens\":9,\"output_tokens\":3,\"total_tokens\":12}}}\n\n",
+        ];
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend(translate_sse_chunk("responses", "messages", &mut st, c.as_bytes()));
+        }
+        out.extend(finish_sse("responses", "messages", &mut st));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("event: message_start"), "{text}");
+        assert!(text.contains("\"text\":\"pong\""), "{text}");
+        assert!(text.contains("\"type\":\"tool_use\""), "{text}");
+        assert!(text.contains("get_weather"), "{text}");
+        assert!(text.contains("input_json_delta"), "{text}");
+        assert!(text.contains("\"stop_reason\":\"tool_use\""), "{text}");
+        assert!(text.contains("\"output_tokens\":3"), "{text}");
+        assert!(text.contains("event: message_stop"), "{text}");
+        assert!(!text.contains("[DONE]"), "messages 流不该有 [DONE]: {text}");
+        assert!(!text.contains("response.output_text.delta"), "下游不该出现 responses 事件名: {text}");
+    }
+
+    #[test]
+    fn sse_hub_finish_flushes_unterminated_and_synthesises_terminal() {
+        let mut st = SseState::default();
+        let first = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"m\",\"usage\":{\"input_tokens\":4,\"output_tokens\":0}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n";
+        // 最后一个事件没有跟空行就断流：finish_sse 两跳都要把它冲出来。
+        let tail = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" tail\"}}";
+        let mut out = translate_sse_chunk("messages", "responses", &mut st, first.as_bytes());
+        out.extend(translate_sse_chunk("messages", "responses", &mut st, tail.as_bytes()));
+        out.extend(finish_sse("messages", "responses", &mut st));
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("hello"), "{text}");
+        assert!(text.contains(" tail"), "未结尾事件应被 flush: {text}");
+        assert!(text.contains("response.completed"), "终态应合成: {text}");
+        assert!(text.contains("[DONE]"), "{text}");
     }
 }

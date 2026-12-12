@@ -7,7 +7,8 @@
 //! - `POST /v1/responses`        Responses 入口 → 上游同协议
 //! - `POST /v1/messages`         Anthropic Messages 入口 → 上游同协议
 //!
-//! 调用方用哪种格式进来，就转发到上游同一种协议；不做请求体/响应体转换。
+//! 调用方选入口协议：模型原生支持就直通转发，不支持但可转换时经网关翻译
+//! （chat 与 responses/messages 直译，responses 与 messages 经 chat 两跳，见 translate 模块）。
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1604,6 +1605,32 @@ mod tests {
         )
         .await;
         // deepseek 只有 chat 原生，但网关可把 responses 请求转换为 chat-completions
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn responses_only_model_is_reachable_from_messages_via_hub() {
+        // muse 只有 responses 原生：从 messages 入口进来要经 chat 中转两跳，
+        // 不再是「入口不兼容」的 400；上游不可达所以是 502。
+        let mut cfg = GatewayConfig::default();
+        cfg.enabled_models.push("muse-ember-1.1-free".into());
+        let st = state(cfg, cat());
+        let (status, _) = post_json_to(
+            st,
+            "/v1/messages",
+            r#"{"model":"muse-ember-1.1-free","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // 组里同理：free 组只有 muse，从 messages 入口按组请求也应命中并走到上游。
+        let st = state(GatewayConfig::default(), cat());
+        let (status, _) = post_json_to(
+            st,
+            "/v1/messages",
+            r#"{"model":"group/free","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
     }
 
