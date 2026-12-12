@@ -124,6 +124,17 @@ jobs:
         with:
           workspaces: ". -> target"
 
+      # NSH 的 Windows runner 在 target/runner 里单独编译，它依赖的 nsh-* 宿主 crate
+      # 不在工作区依赖图里，会被 rust-cache 的清理删掉导致每次重编（约 10 分钟）。
+      # 单独缓存这一目录；步骤声明在 rust-cache 之后，后置保存时先存它再被清理。
+      - name: Cache NSH runner build
+        uses: actions/cache@v4
+        with:
+          path: target/runner
+          key: nsh-runner-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}-nsh-0.9.0
+          restore-keys: |
+            nsh-runner-${{ runner.os }}-
+
       - name: Build installer
         shell: pwsh
         run: .\scripts\package.ps1
