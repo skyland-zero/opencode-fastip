@@ -900,6 +900,67 @@ pub fn finish_sse(from: &str, to: &str, st: &mut SseState) -> Vec<u8> {
     out
 }
 
+/// chat 的 tool_choice（字符串或嵌套 `{type:function,function:{name}}`）→ responses 形状（扁平 `{type:function,name}`）。
+/// 原样克隆嵌套形状发给 responses 上游会被 400 拒绝（实测）。
+fn tool_choice_to_responses(tc: &Value) -> Value {
+    if tc.is_string() {
+        return tc.clone();
+    }
+    let name = tc
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .or_else(|| tc.get("name"));
+    match name {
+        Some(n) => json!({"type": "function", "name": n}),
+        None => tc.clone(),
+    }
+}
+
+/// responses 形状（`{type:function,name}`）→ chat 嵌套形状。
+fn tool_choice_to_chat(tc: &Value) -> Value {
+    if tc.is_string() {
+        return tc.clone();
+    }
+    let name = tc
+        .get("name")
+        .or_else(|| tc.get("function").and_then(|f| f.get("name")));
+    match name {
+        Some(n) => json!({"type": "function", "function": {"name": n}}),
+        None => tc.clone(),
+    }
+}
+
+/// chat 的 tool_choice → messages 形状：强制函数变 `{type:tool,name}`，`required` 变 `{type:any}`。
+fn tool_choice_to_messages(tc: &Value) -> Value {
+    match tc.as_str() {
+        Some("required") => return json!({"type": "any"}),
+        Some("none") => return json!({"type": "none"}),
+        Some(_) => return json!({"type": "auto"}),
+        None => {}
+    }
+    let name = tc
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .or_else(|| tc.get("name"));
+    match name {
+        Some(n) => json!({"type": "tool", "name": n}),
+        None => json!({"type": "auto"}),
+    }
+}
+
+/// messages 的 tool_choice → chat 形状：`{type:any}` 变 `"required"`，`{type:tool,name}` 变嵌套强制。
+fn tool_choice_messages_to_chat(tc: &Value) -> Value {
+    match tc.get("type").and_then(|t| t.as_str()) {
+        Some("any") => json!("required"),
+        Some("none") => json!("none"),
+        Some("tool") => match tc.get("name") {
+            Some(n) => json!({"type": "function", "function": {"name": n}}),
+            None => json!("auto"),
+        },
+        _ => json!("auto"),
+    }
+}
+
 fn chat_to_responses(body: &Value) -> Result<Value, String> {
     let mut out = serde_json::Map::new();
     if let Some(m) = body.get("model") {
@@ -1042,7 +1103,7 @@ fn chat_to_responses(body: &Value) -> Result<Value, String> {
         }
     }
     if let Some(tc) = body.get("tool_choice") {
-        out.insert("tool_choice".into(), tc.clone());
+        out.insert("tool_choice".into(), tool_choice_to_responses(tc));
     }
     if let Some(v) = body.get("parallel_tool_calls") {
         out.insert("parallel_tool_calls".into(), v.clone());
@@ -1138,7 +1199,9 @@ fn responses_to_chat(body: &Value) -> Result<Value, String> {
         }
         if !out_tools.is_empty() { out.insert("tools".into(), Value::Array(out_tools)); }
     }
-    if let Some(tc) = body.get("tool_choice") { out.insert("tool_choice".into(), tc.clone()); }
+    if let Some(tc) = body.get("tool_choice") {
+        out.insert("tool_choice".into(), tool_choice_to_chat(tc));
+    }
     if let Some(v) = body.get("parallel_tool_calls") { out.insert("parallel_tool_calls".into(), v.clone()); }
     if let Some(r) = body.get("reasoning").and_then(|r| r.get("effort")) {
         out.insert("reasoning_effort".into(), r.clone());
@@ -1409,6 +1472,9 @@ fn chat_to_messages(body: &Value) -> Result<Value, String> {
         }
         if !out_tools.is_empty() { out.insert("tools".into(), Value::Array(out_tools)); }
     }
+    if let Some(tc) = body.get("tool_choice") {
+        out.insert("tool_choice".into(), tool_choice_to_messages(tc));
+    }
     Ok(Value::Object(out))
 }
 
@@ -1487,6 +1553,9 @@ fn messages_to_chat(body: &Value) -> Result<Value, String> {
             out_tools.push(json!({"type":"function","function":{"name": t.get("name").cloned().unwrap_or(json!("")), "description": t.get("description").cloned().unwrap_or(json!("")), "parameters": t.get("input_schema").cloned().unwrap_or(json!({"type":"object","properties":{}}))}}));
         }
         if !out_tools.is_empty() { out.insert("tools".into(), Value::Array(out_tools)); }
+    }
+    if let Some(tc) = body.get("tool_choice") {
+        out.insert("tool_choice".into(), tool_choice_messages_to_chat(tc));
     }
     Ok(Value::Object(out))
 }
@@ -1866,5 +1935,44 @@ mod tests {
         assert!(text.contains(" tail"), "未结尾事件应被 flush: {text}");
         assert!(text.contains("response.completed"), "终态应合成: {text}");
         assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[test]
+    fn tool_choice_shapes_all_directions() {
+        // chat 嵌套强制 -> responses 扁平（实测原样克隆会被上游 400）
+        let req = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"function","function":{"name":"get_weather"}}});
+        let out = translate_request("chat-completions", "responses", &req).unwrap();
+        assert_eq!(out["tool_choice"], json!({"type":"function","name":"get_weather"}));
+
+        // responses 扁平 -> chat 嵌套
+        let req = json!({"model":"m","input":"hi","tool_choice":{"type":"function","name":"get_weather"}});
+        let out = translate_request("responses", "chat-completions", &req).unwrap();
+        assert_eq!(out["tool_choice"], json!({"type":"function","function":{"name":"get_weather"}}));
+
+        // chat -> messages：强制变 tool，required 变 any
+        let req = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"function","function":{"name":"get_weather"}}});
+        let out = translate_request("chat-completions", "messages", &req).unwrap();
+        assert_eq!(out["tool_choice"], json!({"type":"tool","name":"get_weather"}));
+        let req = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"});
+        let out = translate_request("chat-completions", "messages", &req).unwrap();
+        assert_eq!(out["tool_choice"], json!({"type":"any"}));
+
+        // messages -> chat：tool 变嵌套强制，any 变 required
+        let req = json!({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"tool","name":"get_weather"}});
+        let out = translate_request("messages", "chat-completions", &req).unwrap();
+        assert_eq!(out["tool_choice"], json!({"type":"function","function":{"name":"get_weather"}}));
+        let req = json!({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"any"}});
+        let out = translate_request("messages", "chat-completions", &req).unwrap();
+        assert_eq!(out["tool_choice"], json!("required"));
+
+        // 字符串形态原样过桥
+        let req = json!({"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"});
+        let out = translate_request("chat-completions", "responses", &req).unwrap();
+        assert_eq!(out["tool_choice"], json!("required"));
+
+        // 两跳：messages 强制 tool -> responses 扁平
+        let req = json!({"model":"m","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tool_choice":{"type":"tool","name":"get_weather"}});
+        let out = translate_request("messages", "responses", &req).unwrap();
+        assert_eq!(out["tool_choice"], json!({"type":"function","name":"get_weather"}));
     }
 }
