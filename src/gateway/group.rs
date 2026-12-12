@@ -86,45 +86,13 @@ pub fn resolve(g: &GroupConfig, catalog: &Catalog) -> Vec<String> {
     out
 }
 
-/// 把 `free:*` 展开成目录里的全部免费模型 id：已有的具体成员保持原顺序
-/// （顺序就是优先级），目录里的免费模型只补缺。返回是否有改动。
-pub fn expand_free(g: &mut GroupConfig, catalog: &Catalog) -> bool {
-    let all_free = |m: &str| matches!(m.trim(), "free:*" | "free:");
-    if !g.members
-        .iter()
-        .any(|m| all_free(m) && g.member_enabled(m))
-    {
-        return false;
-    }
-    let free: Vec<String> = catalog
-        .models
-        .iter()
-        .filter(|m| m.is_free())
-        .map(|m| m.id.clone())
-        .collect();
-    if free.is_empty() {
-        return false;
-    }
-    let mut members: Vec<String> = Vec::new();
-    for m in &g.members {
-        let m = m.trim();
-        if m.is_empty() || (all_free(m) && g.member_enabled(m)) {
-            continue;
-        }
-        if !members.iter().any(|x| x == m) {
-            members.push(m.to_string());
-        }
-    }
-    for f in free {
-        if !members.iter().any(|x| x == &f) {
-            members.push(f);
-        }
-    }
-    if members == g.members {
-        return false;
-    }
-    g.members = members;
-    true
+/// 保留 `free:*` 模式本身，不再把模式展开成具体成员写回配置。
+///
+/// 模式在 [`resolve`] 里每次按当前目录动态展开；若把展开结果落盘成具体 id，
+/// 模式就消失了：新增免费模型进不来、已下架的模型还会残留成具体成员。
+/// 因此这里是 no-op（恒返回 `false`），只为调用方的兼容保留签名。
+pub fn expand_free(_g: &mut GroupConfig, _catalog: &Catalog) -> bool {
+    false
 }
 
 /// 按策略排序（第一个是首选，其余是故障转移顺序）。
@@ -296,17 +264,16 @@ mod tests {
     }
 
     #[test]
-    fn expand_free_replaces_pattern_keeping_priority() {
+    fn expand_free_keeps_pattern_and_resolve_expands_dynamically() {
         let c = catalog();
-        // 已排在前面的具体成员保持位置，free:* 剩下的成员补在后面
         let mut g = group(&["iceman-contributor-free", "free:*"], Routing::Order);
-        assert!(expand_free(&mut g, &c));
+        // 不再物化：模式必须留在配置里，目录变了能跟上。
+        assert!(!expand_free(&mut g, &c));
+        assert_eq!(g.members, ["iceman-contributor-free", "free:*"]);
         assert_eq!(
-            g.members,
+            resolve(&g, &c),
             ["iceman-contributor-free", "muse-ember-1.1-free"]
         );
-        // 已经展开过就不再动
-        assert!(!expand_free(&mut g, &c));
     }
 
     #[test]

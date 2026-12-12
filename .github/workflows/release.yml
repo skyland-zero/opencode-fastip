@@ -24,13 +24,23 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Verify tag matches nsh.json
+      - name: Verify version consistency
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
           $nsh = Get-Content nsh.json -Raw | ConvertFrom-Json
-          if ($nsh.version -ne $version) {
-            throw "tag $env:GITHUB_REF_NAME does not match nsh.json version $($nsh.version)"
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME -replace '^v', ''
+            if ($nsh.version -ne $version) {
+              throw "tag $env:GITHUB_REF_NAME does not match nsh.json version $($nsh.version)"
+            }
+            $cargo = Get-Content Cargo.toml -Raw
+            $m = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
+            if (-not $m.Success -or $m.Groups[1].Value -ne $version) {
+              throw "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $($m.Groups[1].Value)"
+            }
+          } else {
+            # workflow_dispatch 从分支触发：没有 tag，版本以 nsh.json 为准。
+            $version = $nsh.version
           }
           Write-Host "release version: $version"
 

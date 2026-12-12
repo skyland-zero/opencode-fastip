@@ -131,17 +131,24 @@ impl IntegrationSettings {
     }
 
     /// 读配置；不存在时写一份默认值，方便用户直接改。
+    /// 解析失败先把原文件原样留一份 `.broken`；读失败（权限/占用）只回默认值、
+    /// 不覆盖原文件——否则下一次保存就会把完好的选项目录静默冲掉。
     pub fn load_or_create() -> Self {
         let p = Self::path();
         match std::fs::read_to_string(&p) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
                 log::warn!("integration.json 解析失败（用默认值）: {e}");
+                let _ = std::fs::copy(&p, p.with_extension("json.broken"));
                 Self::default()
             }),
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let cfg = Self::default();
                 let _ = cfg.save();
                 cfg
+            }
+            Err(e) => {
+                log::warn!("integration.json 读取失败（用默认值、不覆盖原文件）: {e}");
+                Self::default()
             }
         }
     }

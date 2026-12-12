@@ -118,10 +118,10 @@ pub fn usage_path() -> PathBuf {
 }
 
 pub fn prune_records(records: &mut VecDeque<UsageRecord>, now_ms: u64) {
+    // 记录的 ts 是响应头到达时间、入队却是流结束时间，长流会乱序入队；
+    // 只从头部裁会因为头部有一条未过期的就停住，所以全量 retain。
     let min_ts = now_ms.saturating_sub(RETAIN_MS);
-    while records.front().is_some_and(|r| r.ts_ms < min_ts) {
-        records.pop_front();
-    }
+    records.retain(|r| r.ts_ms >= min_ts);
 }
 
 pub fn load_recent(now_ms: u64) -> VecDeque<UsageRecord> {
@@ -159,7 +159,8 @@ pub fn compact_file(records: &[UsageRecord]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("jsonl.tmp");
+    // 临时名带 pid+时间，避免两个实例/两次压缩互相踩同一个 tmp。
+    let tmp = path.with_extension(format!("jsonl.tmp{}-{}", std::process::id(), crate::log::now_ms()));
     {
         let mut f = std::fs::File::create(&tmp)?;
         for rec in records {
@@ -192,9 +193,9 @@ pub fn summarize(records: &[&UsageRecord]) -> UsageSummary {
     let mut ttft_n = 0u64;
     for r in records {
         s.requests += 1;
-        s.prompt_tokens += r.prompt_tokens.unwrap_or(0);
-        s.completion_tokens += r.completion_tokens.unwrap_or(0);
-        s.total_tokens += r.total_tokens.unwrap_or(r.prompt_tokens.unwrap_or(0) + r.completion_tokens.unwrap_or(0));
+        s.prompt_tokens = s.prompt_tokens.saturating_add(r.prompt_tokens.unwrap_or(0));
+        s.completion_tokens = s.completion_tokens.saturating_add(r.completion_tokens.unwrap_or(0));
+        s.total_tokens = s.total_tokens.saturating_add(r.total_tokens.unwrap_or_else(|| r.prompt_tokens.unwrap_or(0).saturating_add(r.completion_tokens.unwrap_or(0))));
         if let Some(tps) = r.tps {
             tps_sum += tps;
             tps_n += 1;
@@ -217,9 +218,9 @@ pub fn aggregate_by_model(records: &[&UsageRecord]) -> Vec<ModelStats> {
     for r in records {
         let e = map.entry(r.model.clone()).or_insert_with(|| ModelStats { model: r.model.clone(), ..Default::default() });
         e.requests += 1;
-        e.prompt_tokens += r.prompt_tokens.unwrap_or(0);
-        e.completion_tokens += r.completion_tokens.unwrap_or(0);
-        e.total_tokens += r.total_tokens.unwrap_or(r.prompt_tokens.unwrap_or(0) + r.completion_tokens.unwrap_or(0));
+        e.prompt_tokens = e.prompt_tokens.saturating_add(r.prompt_tokens.unwrap_or(0));
+        e.completion_tokens = e.completion_tokens.saturating_add(r.completion_tokens.unwrap_or(0));
+        e.total_tokens = e.total_tokens.saturating_add(r.total_tokens.unwrap_or_else(|| r.prompt_tokens.unwrap_or(0).saturating_add(r.completion_tokens.unwrap_or(0))));
         e.last_ts_ms = e.last_ts_ms.max(r.ts_ms);
         if let Some(tps) = r.tps { let v = tps_sum.entry(r.model.clone()).or_default(); v.0 += tps; v.1 += 1; }
         if let Some(ttft) = r.ttft_ms { let v = ttft_sum.entry(r.model.clone()).or_default(); v.0 += ttft; v.1 += 1; }
@@ -250,9 +251,9 @@ pub fn bucket_records(records: &[&UsageRecord], window: UsageWindow, now_ms: u64
         if r.ts_ms < start || r.ts_ms > end { continue; }
         let idx = ((r.ts_ms - start / bucket_ms * bucket_ms) / bucket_ms) as usize;
         if let Some(b) = buckets.get_mut(idx) {
-            b.prompt_tokens += r.prompt_tokens.unwrap_or(0);
-            b.completion_tokens += r.completion_tokens.unwrap_or(0);
-            b.total_tokens += r.total_tokens.unwrap_or(r.prompt_tokens.unwrap_or(0) + r.completion_tokens.unwrap_or(0));
+            b.prompt_tokens = b.prompt_tokens.saturating_add(r.prompt_tokens.unwrap_or(0));
+            b.completion_tokens = b.completion_tokens.saturating_add(r.completion_tokens.unwrap_or(0));
+            b.total_tokens = b.total_tokens.saturating_add(r.total_tokens.unwrap_or_else(|| r.prompt_tokens.unwrap_or(0).saturating_add(r.completion_tokens.unwrap_or(0))));
             if let Some(tps) = r.tps { b.tps_sum += tps; b.tps_count += 1; }
         }
     }
@@ -378,6 +379,45 @@ pub fn parse_usage_from_json_bytes(bytes: &[u8]) -> (Option<u64>, Option<u64>, O
     parse_usage_value(&v)
 }
 
+/// 从响应尾部（可能只是截断的后段，不是完整 JSON）里抠出最后一个 `usage` 对象。
+///
+/// 用量在 JSON 靠尾部，保留尾巴 8KB 时按完整文档解析必然失败；这里按括号配平
+/// 截出最后一个 usage 对象再解析。
+pub fn parse_usage_from_json_tail(bytes: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let text = String::from_utf8_lossy(bytes);
+    let Some(u) = text.rfind("\"usage\"") else { return (None, None, None); };
+    let Some(open_rel) = text[u..].find('{') else { return (None, None, None); };
+    let start = u + open_rel;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, ch) in text[start..].char_indices() {
+        if in_str {
+            if esc { esc = false; }
+            else if ch == '\\' { esc = true; }
+            else if ch == '"' { in_str = false; }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let obj = &text[start..start + i + ch.len_utf8()];
+                    let doc = format!("{{\"usage\":{obj}}}");
+                    return match serde_json::from_str::<serde_json::Value>(&doc) {
+                        Ok(v) => parse_usage_value(&v),
+                        Err(_) => (None, None, None),
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    (None, None, None)
+}
+
 /// 从 SSE 文本（可能只是尾部）里提取最后一个 usage。
 pub fn parse_usage_from_sse_bytes(bytes: &[u8]) -> (Option<u64>, Option<u64>, Option<u64>) {
     let text = String::from_utf8_lossy(bytes);
@@ -406,7 +446,7 @@ fn parse_usage_value(v: &serde_json::Value) -> (Option<u64>, Option<u64>, Option
     if let Some(u) = usage {
         let prompt = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(as_u64);
         let completion = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(as_u64);
-        let total = u.get("total_tokens").and_then(as_u64).or_else(|| match (prompt, completion) { (Some(p), Some(c)) => Some(p+c), _ => None });
+        let total = u.get("total_tokens").and_then(as_u64).or_else(|| match (prompt, completion) { (Some(p), Some(c)) => Some(p.saturating_add(c)), _ => None });
         if prompt.is_some() || completion.is_some() || total.is_some() {
             return (prompt, completion, total);
         }

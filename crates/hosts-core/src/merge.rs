@@ -5,7 +5,7 @@
 //! 2. 其他一切行原样保留，顺序不变。
 //! 3. 结果幂等：对同一输入合并两次，第二次 `action == Unchanged`。
 
-use crate::block::{BEGIN_MARKER, END_MARKER, HostsEntry, extract_block, render_block};
+use crate::block::{BEGIN_MARKER, END_MARKER, HostsEntry, render_block};
 
 /// 这次合并对块做了什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,30 +69,36 @@ pub fn merge(existing: &str, entries: &[HostsEntry]) -> MergeOutcome {
 
     let in_block = |idx: usize| ranges.iter().any(|(s, e)| idx >= *s && idx <= *e);
 
-    // 块外、但域名属于我们认领集合的生效行：删掉（避免与我们冲突）
+    // 块外、但任意别名命中我们认领域名的生效行：删掉（避免与我们冲突）。
+    // 一行可以写多个主机名（`1.2.3.4 a.example opencode.ai`），只看第一个会漏删。
     let mut removed_foreign = 0;
     let mut kept: Vec<String> = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
         if in_block(idx) {
             continue;
         }
-        if !line.trim_start().starts_with('#') {
-            if let Some(domain) = active_domain(line) {
-                if claimed.iter().any(|c| c.eq_ignore_ascii_case(domain)) {
-                    removed_foreign += 1;
-                    continue;
-                }
-            }
+        if !line.trim_start().starts_with('#')
+            && active_domains(line)
+                .iter()
+                .any(|d| claimed.iter().any(|c| c.eq_ignore_ascii_case(d)))
+        {
+            removed_foreign += 1;
+            continue;
         }
         kept.push(line.clone());
     }
 
     let had_block = !ranges.is_empty();
-    let previous = extract_block(existing);
-    let action = match (had_block, previous) {
-        (false, _) => BlockAction::Inserted,
-        (true, Some(prev)) if prev == entries => BlockAction::Unchanged,
-        (true, _) => BlockAction::Replaced,
+    // 归一化后的原文（行以 \n 连接、末尾带换行）：与最终内容完全一致才算 Unchanged。
+    // 这样重复块被合并、块被挪位等「条目没变但文件要变」的情况会正确报 Replaced，
+    // `apply()` 才不会因为误报 Unchanged 而把清理跳过。
+    let normalized: String = {
+        let mut n = String::with_capacity(existing.len());
+        for l in &lines {
+            n.push_str(l);
+            n.push('\n');
+        }
+        n
     };
 
     // 去掉尾部空行，挂上块
@@ -111,6 +117,14 @@ pub fn merge(existing: &str, entries: &[HostsEntry]) -> MergeOutcome {
     content.push_str(&block);
     content.push('\n');
 
+    let action = if !had_block {
+        BlockAction::Inserted
+    } else if content == normalized {
+        BlockAction::Unchanged
+    } else {
+        BlockAction::Replaced
+    };
+
     MergeOutcome {
         content,
         action,
@@ -118,12 +132,22 @@ pub fn merge(existing: &str, entries: &[HostsEntry]) -> MergeOutcome {
     }
 }
 
-/// 一行生效记录里的域名（`1.2.3.4 foo.com bar` 取 `foo.com`）。
-fn active_domain(line: &str) -> Option<&str> {
+/// 一行生效记录里的全部主机名（`#` 之后是注释，不算）。
+/// IP 可以是 IPv4（数字+点）也可以是 IPv6（含冒号），如 `::1 opencode.ai`。
+fn active_domains(line: &str) -> Vec<&str> {
     let mut it = line.split_whitespace();
-    let ip = it.next()?;
-    if !ip.chars().all(|c| c.is_ascii_digit() || c == '.') || !ip.contains('.') {
-        return None;
+    let Some(ip) = it.next() else { return Vec::new() };
+    let is_ip = ip.contains(':')
+        || (ip.contains('.') && ip.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    if !is_ip {
+        return Vec::new();
     }
-    it.next()
+    let mut out = Vec::new();
+    for tok in it {
+        if tok.starts_with('#') {
+            break;
+        }
+        out.push(tok);
+    }
+    out
 }

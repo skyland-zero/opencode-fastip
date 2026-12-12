@@ -26,6 +26,7 @@ pub fn pending_path() -> PathBuf {
 /// 提权 helper 的受保护状态目录：备份、锁、结果。
 pub fn state_dir() -> PathBuf {
     std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(Config::data_dir)
         .join("opencode-fastip")

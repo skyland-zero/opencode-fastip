@@ -44,7 +44,11 @@ where
             let f = Arc::clone(&f);
             scope.spawn(move || {
                 loop {
-                    let next = { iter.lock().unwrap().next() };
+                    let next = {
+                        iter.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .next()
+                    };
                     let Some((i, item)) = next else { break };
                     let r = f(item);
                     if out_tx.send((i, r)).is_err() {

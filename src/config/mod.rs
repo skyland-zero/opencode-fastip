@@ -110,7 +110,9 @@ impl Default for Config {
 
             switch_ratio: 0.15,
             switch_min_ms: 12,
-            degrade_ms: 800,
+            // 必须低于 max_ttfb_ms+抖动折半的可达分数上限，否则劣化判定永不触发
+            // （旧值 800 配默认 max_ttfb 400 就是死代码）。
+            degrade_ms: 350,
             min_switch_interval_minutes: 30,
             consecutive_bad: 2,
 
@@ -130,6 +132,20 @@ impl Config {
         if self.interval_minutes < 5 {
             self.interval_minutes = 5;
             fixed.push("interval_minutes");
+        }
+        if self.interval_minutes > 10_080 {
+            // 一周上限：防止手改配置后 `interval * 60` 一类计算溢出、或间隔大到实际永不探测。
+            self.interval_minutes = 10_080;
+            fixed.push("interval_minutes");
+        }
+        if self.max_ttfb_ms == 0 {
+            self.max_ttfb_ms = 400;
+            fixed.push("max_ttfb_ms");
+        }
+        if self.degrade_ms > self.max_ttfb_ms {
+            // 劣化阈值高于候选分数上限时永远达不到，夹到与上限一致。
+            self.degrade_ms = self.max_ttfb_ms;
+            fixed.push("degrade_ms");
         }
         if self.coarse_concurrency == 0 || self.coarse_concurrency > 128 {
             self.coarse_concurrency = 32;
@@ -199,7 +215,10 @@ impl Config {
             *d = d.trim().to_ascii_lowercase();
         }
         self.hosts_entries.retain(|d| !d.is_empty());
-        self.hosts_entries.dedup();
+        // 全局去重保序（`dedup` 只处理相邻重复，非相邻重复会穿过校验在 helper 里被拒）。
+        let mut seen_domains = std::collections::BTreeSet::new();
+        self.hosts_entries
+            .retain(|d| seen_domains.insert(d.clone()));
         let before = self.hosts_entries.len();
         self.hosts_entries.retain(|d| hosts_core::is_pinned_domain(d));
         if self.hosts_entries.len() != before {
@@ -217,11 +236,28 @@ impl Config {
     ///
     /// 不用 `data_dir()`：M0 实测它在 `cargo run` 下返回 `Roaming\default`，
     /// 而计划任务要读的 `pending.json` 必须两种形态都可预测。
+    /// 环境变量缺失/为空时回落到 USERPROFILE 下的同名结构，而不是临时目录
+    /// （临时目录会被系统清理、且不同启动上下文会指向不同位置造成双写）。
     pub fn data_dir() -> PathBuf {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("opencode-fastip")
+        fn env_nonempty(key: &str) -> Option<std::ffi::OsString> {
+            std::env::var_os(key).filter(|v| !v.is_empty())
+        }
+        if let Some(v) = env_nonempty("LOCALAPPDATA") {
+            return PathBuf::from(v).join("opencode-fastip");
+        }
+        if let Some(v) = env_nonempty("USERPROFILE") {
+            return PathBuf::from(v)
+                .join("AppData")
+                .join("Local")
+                .join("opencode-fastip");
+        }
+        if let Some(v) = env_nonempty("HOME") {
+            return PathBuf::from(v)
+                .join(".local")
+                .join("share")
+                .join("opencode-fastip");
+        }
+        std::env::temp_dir().join("opencode-fastip")
     }
 
     /// `config.json` 的完整路径。

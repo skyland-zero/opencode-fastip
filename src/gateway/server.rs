@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -87,11 +87,28 @@ pub struct GatewayState {
     metrics_version: std::sync::atomic::AtomicU64,
     metrics_writes: std::sync::atomic::AtomicU64,
     seq: std::sync::atomic::AtomicU64,
+    /// 串行化热更新（两个保存并发时会把 config/upstream 交叉写坏）。
+    update_lock: Mutex<()>,
+    /// 上游 base/key 变过、目录还没按新上游刷新过。
+    catalog_stale: std::sync::atomic::AtomicBool,
+    /// 用量文件 append/compact 的串行锁（防快照与 append 交错丢记录）。
+    metrics_io: Arc<Mutex<()>>,
+}
+
+/// 锁中毒时取回内部值继续用：单次 panic 不该把整个网关钉死。
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn read_lock<T>(m: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    m.read().unwrap_or_else(|e| e.into_inner())
+}
+fn write_lock<T>(m: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(|e| e.into_inner())
 }
 
 impl GatewayState {
     fn next_round(&self, group: &str) -> u64 {
-        let mut m = self.rounds.lock().unwrap();
+        let mut m = self.rounds.lock().unwrap_or_else(|e| e.into_inner());
         let n = m.entry(group.to_string()).or_insert(0);
         let v = *n;
         *n = n.wrapping_add(1);
@@ -99,7 +116,7 @@ impl GatewayState {
     }
 
     fn remembered(&self, session: &str, members: &[String]) -> Option<String> {
-        let mut m = self.sessions.lock().unwrap();
+        let mut m = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let hit = m
             .get(session)
             .filter(|(prev, _)| members.iter().any(|x| x == prev))
@@ -113,7 +130,7 @@ impl GatewayState {
     }
 
     fn remember(&self, session: &str, member: &str) {
-        let mut m = self.sessions.lock().unwrap();
+        let mut m = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let now = crate::log::now_ms();
         // 到上限时淘汰最旧的 1/4，而不是全清：全清会让所有会话的粘性同时丢失。
         if m.len() >= 4096 && !m.contains_key(session) {
@@ -132,7 +149,7 @@ impl GatewayState {
 
     /// 记录一条路由事件（最近 N 条，尾部最新）。
     fn record(&self, ev: RouteEvent) {
-        let mut q = self.recent.lock().unwrap();
+        let mut q = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         if q.len() >= RECENT_MAX {
             q.pop_front();
         }
@@ -141,38 +158,50 @@ impl GatewayState {
 
     /// 读取最近路由事件（按时间正序）。
     pub fn recent_routes(&self) -> Vec<RouteEvent> {
-        self.recent.lock().unwrap().iter().cloned().collect()
+        self.recent.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
     }
 
     /// 记录一条用量指标（内存 + JSONL 持久化，保留 72 小时）。
-    fn record_metric(&self, rec: crate::gateway::metrics::UsageRecord) {
-        {
-            let mut q = self.metrics.lock().unwrap();
-            q.push_back(rec.clone());
-            let now = crate::log::now_ms();
-            crate::gateway::metrics::prune_records(&mut q, now);
-        }
-        self.metrics_version
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Err(e) = crate::gateway::metrics::append_record(&rec) {
-            log::warn!("写入 gateway-usage.jsonl 失败: {e}");
-        }
-        let n = self
-            .metrics_writes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        if n % 200 == 0 {
-            let snap: Vec<crate::gateway::metrics::UsageRecord> =
-                self.metrics.lock().unwrap().iter().cloned().collect();
-            if let Err(e) = crate::gateway::metrics::compact_file(&snap) {
-                log::warn!("压缩 gateway-usage.jsonl 失败: {e}");
+    ///
+    /// 文件 IO 在 `metrics_io` 锁内串行：append 与每 200 次的 compact 不会交错
+    /// （否则 compact 的快照会把快照之后 append 的记录从文件里冲掉）。
+    /// compact 本身挪到单独线程，避免在流的 poll/drop 路径上同步写盘。
+    fn record_metric(self: &Arc<Self>, rec: crate::gateway::metrics::UsageRecord) {
+        let due_compact = {
+            let _io = lock(&self.metrics_io);
+            {
+                let mut q = lock(&self.metrics);
+                q.push_back(rec.clone());
+                let now = crate::log::now_ms();
+                crate::gateway::metrics::prune_records(&mut q, now);
             }
+            self.metrics_version
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Err(e) = crate::gateway::metrics::append_record(&rec) {
+                log::warn!("写入 gateway-usage.jsonl 失败: {e}");
+            }
+            let n = self
+                .metrics_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            n % 200 == 0
+        };
+        if due_compact {
+            let st = self.clone();
+            std::thread::spawn(move || {
+                let _io = lock(&st.metrics_io);
+                let snap: Vec<crate::gateway::metrics::UsageRecord> =
+                    lock(&st.metrics).iter().cloned().collect();
+                if let Err(e) = crate::gateway::metrics::compact_file(&snap) {
+                    log::warn!("压缩 gateway-usage.jsonl 失败: {e}");
+                }
+            });
         }
     }
 
     /// 获取 72 小时内的用量记录（按时间正序）。
     pub fn recent_metrics(&self) -> Arc<Vec<crate::gateway::metrics::UsageRecord>> {
-        Arc::new(self.metrics.lock().unwrap().iter().cloned().collect())
+        Arc::new(self.metrics.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect())
     }
 
     fn next_seq(&self) -> u64 {
@@ -195,8 +224,10 @@ impl GatewayState {
     /// `listen` 和总开关 `enabled` 只在启动时使用，改动以提示形式返回，运行时保持原值，
     /// 直到重启应用。返回的 `Ok` 是这些提示（也可能包含被修正的字段）。
     pub fn update_config(&self, mut cfg: GatewayConfig) -> Result<Vec<String>, String> {
+        // 串行化：两个保存并发时不至于 config 与 upstream 交叉写坏。
+        let _update_guard = lock(&self.update_lock);
         let fixed = cfg.sanitize();
-        let old = self.config.read().unwrap().clone();
+        let old = read_lock(&self.config).clone();
         let mut notes = Vec::new();
         if !fixed.is_empty() {
             notes.push(format!("已修正网关字段: {}", fixed.join(", ")));
@@ -215,22 +246,36 @@ impl GatewayState {
 
         // base / key / 代理地址与凭据 / 超时是上游 client 的构建参数，变了就重建。
         // 代理范围与按模型覆盖不需要重建：每个请求都会重新读取当前配置。
-        let rebuild = cfg.upstream_base != old.upstream_base
-            || cfg.upstream_key != old.upstream_key
+        let upstream_changed =
+            cfg.upstream_base != old.upstream_base || cfg.upstream_key != old.upstream_key;
+        let rebuild = upstream_changed
             || cfg.proxy.client_params() != old.proxy.client_params()
             || cfg.request_timeout_seconds != old.request_timeout_seconds;
-        if rebuild {
-            let upstream = Upstream::new(
-                &cfg.upstream_base,
-                &cfg.upstream_key,
-                &cfg.proxy,
-                Duration::from_secs(cfg.request_timeout_seconds),
+        let upstream = if rebuild {
+            Some(
+                Upstream::new(
+                    &cfg.upstream_base,
+                    &cfg.upstream_key,
+                    &cfg.proxy,
+                    Duration::from_secs(cfg.request_timeout_seconds),
+                )
+                .map_err(|e| format!("重建上游客户端失败: {e}"))?,
             )
-            .map_err(|e| format!("重建上游客户端失败: {e}"))?;
-            *self.upstream.write().unwrap() = upstream;
-        }
+        } else {
+            None
+        };
 
-        *self.config.write().unwrap() = Arc::new(cfg);
+        // 先换配置再换 client，与请求处理里「先读配置、再读 upstream」的顺序对齐，
+        // 并发窗口里最差是新配置配旧 client，不会出现旧规则配新 client 的反向错位。
+        *write_lock(&self.config) = Arc::new(cfg);
+        if let Some(upstream) = upstream {
+            *write_lock(&self.upstream) = upstream;
+        }
+        if upstream_changed {
+            // 目录是旧上游的：标记过期，刷新循环下一 tick 立刻按新上游重拉。
+            self.catalog_stale
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(notes)
     }
 }
@@ -244,14 +289,35 @@ pub fn router(st: Arc<GatewayState>) -> Router {
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(messages))
         .fallback(not_found)
+        // axum 的 Bytes extractor 默认只吃 2MB：长上下文和多模态请求合法地超过它。
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(st)
 }
 
 /// 启动并阻塞。
+/// listen 是否指向非本机地址（解析失败时按本机对待，bind 自会报错）。
+fn listen_is_non_loopback(listen: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    match listen.to_socket_addrs() {
+        Ok(mut iter) => iter.any(|a| !a.ip().is_loopback()),
+        Err(_) => false,
+    }
+}
+
 pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
     let fixed = cfg.sanitize();
     if !fixed.is_empty() {
         log::warn!("gateway.json 修正了字段: {}", fixed.join(", "));
+    }
+    // 非本机监听又没设客户端 key：等于把上游 key 开放给整个局域网，先拒绝启动。
+    if cfg.api_key.trim().is_empty() && listen_is_non_loopback(&cfg.listen) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "网关监听 {} 不是本机地址，但没有设置 api_key，拒绝启动（把 gateway.json 的 listen 改回 127.0.0.1 或设一个 api_key）",
+                cfg.listen
+            ),
+        ));
     }
     let catalog = Catalog::load_cached().unwrap_or_default();
     let upstream = Upstream::new(
@@ -276,22 +342,31 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
         metrics_version: std::sync::atomic::AtomicU64::new(initial_metrics_version),
         metrics_writes: std::sync::atomic::AtomicU64::new(0),
         seq: std::sync::atomic::AtomicU64::new(0),
+        update_lock: Mutex::new(()),
+        catalog_stale: std::sync::atomic::AtomicBool::new(false),
+        metrics_io: Arc::new(Mutex::new(())),
     });
     crate::gateway::publish_state(st.clone());
 
-    // 启动时拉一次目录；之后按间隔刷新（间隔支持热更新，按分钟粒度检查）。
-    refresh_catalog(&st).await;
+    // 先绑端口再拉目录：上游卡住时网关至少先活着（用缓存目录先服务）。
+    let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
+    log::info!("网关已启动: http://{}/v1", cfg.listen);
+
+    // 目录刷新：启动先拉一次，之后按间隔；热更新换了上游 (catalog_stale) 时下一 tick 立刻重拉。
     {
         let st = st.clone();
         tokio::spawn(async move {
+            refresh_catalog(&st).await;
             let mut waited: u64 = 0;
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 waited += 60;
-                let mins = st
-                    .config
-                    .read()
-                    .unwrap()
+                if st.catalog_stale.load(std::sync::atomic::Ordering::Relaxed) {
+                    waited = 0;
+                    refresh_catalog(&st).await;
+                    continue;
+                }
+                let mins = read_lock(&st.config)
                     .catalog_refresh_minutes
                     .clamp(1, 24 * 60) as u64;
                 if waited >= mins * 60 {
@@ -302,25 +377,32 @@ pub async fn serve(mut cfg: GatewayConfig) -> std::io::Result<()> {
         });
     }
 
-    let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
-    log::info!("网关已启动: http://{}/v1", cfg.listen);
     axum::serve(listener, router(st)).await
 }
 
 async fn refresh_catalog(st: &GatewayState) {
     // 没有上游 key 就拉不了目录，也不该写变化标记。
-    if st.config.read().unwrap().upstream_key.trim().is_empty() {
+    if st.config.read().unwrap_or_else(|e| e.into_inner()).upstream_key.trim().is_empty() {
         log::info!("没有上游 key，跳过模型目录刷新");
         return;
     }
-    let upstream = st.upstream.read().unwrap().clone();
+    let upstream = st.upstream.read().unwrap_or_else(|e| e.into_inner()).clone();
     match upstream.fetch_catalog().await {
         Ok(cat) => {
+            // 空目录多半是上游抽风（200 + 空 data）：不能冲掉好缓存。
+            let existing_nonempty =
+                !read_lock(&st.catalog).models.is_empty();
+            if cat.models.is_empty() && existing_nonempty {
+                log::warn!("上游返回空目录，保留现有 {} 个模型不覆盖", read_lock(&st.catalog).models.len());
+                return;
+            }
+            st.catalog_stale
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             if let Err(e) = cat.save_cached() {
                 log::warn!("目录缓存写入失败: {e}");
             }
             // 免费模型变了就留个标记，UI 心跳会重新展开分组并同步客户端配置。
-            let change = crate::gateway::sync::diff(&st.catalog.read().unwrap(), &cat);
+            let change = crate::gateway::sync::diff(&st.catalog.read().unwrap_or_else(|e| e.into_inner()), &cat);
             if !change.is_empty() {
                 match crate::gateway::sync::SyncMarker::real().write(&change) {
                     Ok(()) => log::info!("{}，等待客户端同步", change.summary()),
@@ -328,10 +410,10 @@ async fn refresh_catalog(st: &GatewayState) {
                 }
             }
             log::info!("模型目录已更新: {} 个模型", cat.models.len());
-            *st.catalog.write().unwrap() = Arc::new(cat);
+            *st.catalog.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cat);
         }
         Err(e) => {
-            let n = st.catalog.read().unwrap().models.len();
+            let n = st.catalog.read().unwrap_or_else(|e| e.into_inner()).models.len();
             log::warn!("模型目录拉取失败（沿用 {n} 个缓存模型）: {e}");
         }
     }
@@ -355,12 +437,16 @@ async fn models(State(st): State<Arc<GatewayState>>, headers: HeaderMap) -> Resp
     if let Err(r) = authorize(&st, &headers) {
         return r;
     }
-    let cat = st.catalog.read().unwrap().clone();
-    let cfg = st.config.read().unwrap().clone();
+    let cat = st.catalog.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let cfg = st.config.read().unwrap_or_else(|e| e.into_inner()).clone();
 
     let mut data: Vec<Value> = Vec::new();
     for g in cfg.groups.iter().filter(|g| g.enabled) {
         let members = group::resolve(g, &cat);
+        // 解析为空的组先不挂出来（目录还没拉到时一闪而过好过挂个用不了的模型）。
+        if members.is_empty() {
+            continue;
+        }
         let context = members
             .iter()
             .filter_map(|m| cat.get(m))
@@ -450,17 +536,19 @@ async fn completion(
         );
     }
 
-    let cfg = st.config.read().unwrap().clone();
-    let cat = st.catalog.read().unwrap().clone();
-    let upstream = st.upstream.read().unwrap().clone();
+    let cfg = st.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let cat = st.catalog.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let upstream = st.upstream.read().unwrap_or_else(|e| e.into_inner()).clone();
     let session = session_id(&headers, &v);
     let client = agent::identify(&headers);
     let started = Instant::now();
     let seq = st.next_seq();
 
     // 组：解析成员并按策略排序；普通模型：就它一个。
-    let (group_id, members, routing) = match asked.strip_prefix("group/") {
-        Some(gid) => {
+    let (group_id, members, routing, stays) = match asked.strip_prefix("group/") {
+        Some(gid_raw) => {
+            // sanitize 把组 id 统一成小写；查找时也归一化，不让 `group/Free` 404。
+            let gid = gid_raw.to_ascii_lowercase();
             let Some(g) = cfg.groups.iter().find(|g| g.id == gid) else {
                 return error_response(
                     StatusCode::NOT_FOUND,
@@ -485,7 +573,10 @@ async fn completion(
             }
             let available_native = group_endpoints(&resolved, &cat);
             let available_compat = compatible_group_endpoints(&resolved, &cat, &cfg);
-            if available_compat.is_empty() {
+            // 目录里完全没有的成员不进可用性计数；只剩未知成员时别在这里短路，
+            // 交给后面的尝试拿上游明确报错。
+            let has_unknown = resolved.iter().any(|m| cat.get(m).is_none());
+            if available_compat.is_empty() && !has_unknown {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
@@ -505,12 +596,21 @@ async fn completion(
                 ordered.retain(|m| m != &prev);
                 ordered.insert(0, prev);
             }
-            // 保留能直通或可经网关转换到该入口的成员；目录未知的成员保留，交给上游报错。
-            ordered.retain(|m| {
-                let Some(e) = cat.get(m) else { return true };
-                pick_upstream(protocol, e, &cfg).is_some()
-            });
-            if ordered.is_empty() {
+            // 分区：目录已知且能（直通或转换）到该入口的成员在前并保持选路顺序；
+            // 目录未知的成员垫底——已知成员都失败时才当最后一次尝试拿上游报错，
+            // 不再像以前那样排在最前、一个坏成员就毒化整组。已知但不兼容的剔除。
+            let mut known: Vec<String> = Vec::new();
+            let mut unknown: Vec<String> = Vec::new();
+            for m in ordered {
+                match cat.get(&m) {
+                    Some(e) if pick_upstream(protocol, e, &cfg).is_some() => known.push(m),
+                    Some(_) => {}
+                    None => unknown.push(m),
+                }
+            }
+            let mut members = known;
+            members.extend(unknown);
+            if members.is_empty() {
                 return error_response(
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
@@ -521,7 +621,7 @@ async fn completion(
                     ),
                 );
             }
-            (Some(g.id.clone()), ordered, Some(g.routing.label().to_string()))
+            (Some(g.id.clone()), members, Some(g.routing.label().to_string()), Some(g.stays))
         }
         None => {
             if !cfg.model_enabled(&asked) {
@@ -548,7 +648,7 @@ async fn completion(
                     ),
                 );
             }
-            (None, vec![asked.clone()], None)
+            (None, vec![asked.clone()], None, None)
         }
     };
 
@@ -641,7 +741,11 @@ async fn completion(
                 let status = resp.status();
                 let last_one = i + 1 == members.len();
                 if status.is_success() {
-                    if group_id.is_some() {
+                    // 粘性写入与读取端用同一道门：stays=off/turn 的组不记，
+                    // 省得键越攒越多、之后热改成 session 时突然吃到陈旧映射。
+                    if group_id.is_some()
+                        && matches!(stays, Some(Stays::Auto | Stays::Session))
+                    {
                         st.remember(&session, member);
                     }
                     tries.push(RouteTry {
@@ -685,14 +789,30 @@ async fn completion(
                     return forward(resp, st.clone(), rec, started, protocol, &upstream_protocol, downstream_stream).await;
                 }
                 let code = status.as_u16();
-                let text = truncate(&resp.text().await.unwrap_or_default(), 400);
+                // 先留下要透传的头，再限长读正文（别为错误响应把整份 body 吃进内存）。
+                let retry_after = resp.headers().get(header::RETRY_AFTER).cloned();
+                let req_id = resp
+                    .headers()
+                    .get("x-request-id")
+                    .or_else(|| resp.headers().get("openai-request-id"))
+                    .cloned();
+                let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+                let err_bytes = crate::gateway::upstream::read_capped(resp, 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let text = truncate(&String::from_utf8_lossy(&err_bytes), 400);
                 tries.push(RouteTry {
                     member: member.clone(),
                     status: code,
                     ms: t0.elapsed().as_millis() as u64,
                     error: text.clone(),
                 });
-                if !retryable(code) || last_one {
+                // 换成员的条件：可重试类状态码；目录未知的成员 404（多半是已下线）也换；
+                // 403 若是鉴权/订阅问题，组里每个成员用的是同一把 key，换了也白换。
+                let member_unknown = entry.is_none();
+                let should_retry = retryable(code) && !looks_like_auth_error(&text)
+                    || (code == 404 && member_unknown);
+                if !should_retry || last_one {
                     st.record(RouteEvent {
                         seq,
                         ts_ms: crate::log::now_ms(),
@@ -708,10 +828,12 @@ async fn completion(
                         status: code,
                         ms: started.elapsed().as_millis() as u64,
                     });
-                    return error_response(
-                        StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY),
-                        "upstream_error",
-                        &format!("{member}: {text}"),
+                    return upstream_error_response(
+                        code,
+                        err_bytes,
+                        content_type,
+                        retry_after,
+                        req_id,
                     );
                 }
                 log::warn!("{member} 返回 {code}，试下一个: {}", truncate(&text, 120));
@@ -808,9 +930,9 @@ async fn forward(
 
     let needs_translate = downstream_protocol != upstream_protocol;
 
-    // 非直通 + 非 SSE：缓冲 JSON 后转换
+    // 非直通 + 非 SSE：限长缓冲 JSON 后转换（16MB 足够覆盖正常补全响应）。
     if needs_translate && !is_sse {
-        let bytes = match resp.bytes().await {
+        let bytes = match crate::gateway::upstream::read_capped(resp, 16 * 1024 * 1024).await {
             Ok(b) => b,
             Err(e) => return error_response(StatusCode::BAD_GATEWAY, "upstream_error", &format!("读取上游响应失败: {e}")),
         };
@@ -820,7 +942,7 @@ async fn forward(
         let (p,c,t) = crate::gateway::metrics::parse_usage_from_json_bytes(&bytes);
         rec2.prompt_tokens = p;
         rec2.completion_tokens = c;
-        rec2.total_tokens = t.or_else(|| match (p,c) { (Some(p),Some(c)) => Some(p+c), _ => None });
+        rec2.total_tokens = t.or_else(|| match (p,c) { (Some(p),Some(c)) => Some(p.saturating_add(c)), _ => None });
         rec2.tps = crate::gateway::metrics::UsageRecord::calc_tps(rec2.completion_tokens, rec2.total_ms, rec2.ttft_ms);
         st.record_metric(rec2);
         let parsed: Value = match serde_json::from_slice(&bytes) {
@@ -856,7 +978,7 @@ async fn forward(
     let tap2 = tap.clone();
     let stream = upstream_stream.map(move |chunk| {
         if let Ok(bytes) = &chunk {
-            let mut t = tap2.lock().unwrap();
+            let mut t = tap2.lock().unwrap_or_else(|e| e.into_inner());
             if t.first_byte_ms.is_none() && !bytes.is_empty() {
                 t.first_byte_ms = Some(started.elapsed().as_millis() as u64);
             }
@@ -876,16 +998,42 @@ async fn forward(
         let from = upstream_protocol.to_string();
         let to = downstream_protocol.to_string();
         let conv_state = Arc::new(Mutex::new(translate::SseState::default()));
-        let converted = stream.map(move |chunk: Result<bytes::Bytes, reqwest::Error>| {
-            match chunk {
-                Ok(bytes) => {
-                    let mut stt = conv_state.lock().unwrap();
-                    let out = translate::translate_sse_chunk(&from, &to, &mut stt, &bytes);
-                    Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::from(out))
+        // unfold 而不是 map：流结束后还要把残余的半截事件与终态合成事件吐出去。
+        let converted = futures_util::stream::unfold(
+            (stream, conv_state, from.clone(), to.clone(), false),
+            |(mut s, conv_state, from, to, flushed)| async move {
+                if flushed {
+                    return None;
                 }
-                Err(e) => Err(e),
-            }
-        });
+                match s.next().await {
+                    Some(Ok(bytes)) => {
+                        let out = {
+                            let mut stt = lock(&conv_state);
+                            translate::translate_sse_chunk(&from, &to, &mut stt, &bytes)
+                        };
+                        Some((
+                            Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::from(out)),
+                            (s, conv_state, from, to, false),
+                        ))
+                    }
+                    Some(Err(e)) => Some((Err(e), (s, conv_state, from, to, false))),
+                    None => {
+                        let out = {
+                            let mut stt = lock(&conv_state);
+                            translate::finish_sse(&from, &to, &mut stt)
+                        };
+                        if out.is_empty() {
+                            None
+                        } else {
+                            Some((
+                                Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::from(out)),
+                                (s, conv_state, from, to, true),
+                            ))
+                        }
+                    }
+                }
+            },
+        );
         let boxed: std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>> = Box::pin(converted);
         Body::from_stream(GuardedStream { inner: boxed, _guard: guard })
     } else {
@@ -923,7 +1071,7 @@ struct TapGuard {
 impl Drop for TapGuard {
     fn drop(&mut self) {
         let (tail, first_byte_ms) = {
-            let t = self.tap.lock().unwrap();
+            let t = self.tap.lock().unwrap_or_else(|e| e.into_inner());
             (t.tail.clone(), t.first_byte_ms)
         };
         let mut rec = self.rec.clone();
@@ -933,11 +1081,12 @@ impl Drop for TapGuard {
         let (p, c, total) = if self.is_sse {
             crate::gateway::metrics::parse_usage_from_sse_bytes(&tail)
         } else {
-            crate::gateway::metrics::parse_usage_from_json_bytes(&tail)
+            // tail 只剩最后 8KB，不是完整 JSON：直接抠最后一个 usage 对象。
+            crate::gateway::metrics::parse_usage_from_json_tail(&tail)
         };
         rec.prompt_tokens = p;
         rec.completion_tokens = c;
-        rec.total_tokens = total.or_else(|| match (p, c) { (Some(p), Some(c)) => Some(p + c), _ => None });
+        rec.total_tokens = total.or_else(|| match (p, c) { (Some(p), Some(c)) => Some(p.saturating_add(c)), _ => None });
         rec.tps = crate::gateway::metrics::UsageRecord::calc_tps(rec.completion_tokens, rec.total_ms, rec.ttft_ms);
         self.st.record_metric(rec);
     }
@@ -959,7 +1108,7 @@ where
     ) -> std::task::Poll<Option<Self::Item>> {
         let poll = std::pin::Pin::new(&mut self.inner).poll_next(cx);
         if let std::task::Poll::Ready(None) = &poll {
-            if let Some(g) = self._guard.lock().unwrap().take() {
+            if let Some(g) = self._guard.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 drop(g);
             }
         }
@@ -1029,15 +1178,25 @@ fn endpoint_list(paths: &[&'static str]) -> String {
 }
 
 fn authorize(st: &GatewayState, headers: &HeaderMap) -> Result<(), Response> {
-    let key = st.config.read().unwrap().api_key.clone();
+    let key = st.config.read().unwrap_or_else(|e| e.into_inner()).api_key.clone();
     if key.trim().is_empty() {
         return Ok(());
     }
-    let given = headers
+    // 两种合规发法都认：`Authorization: Bearer …`（scheme 大小写不敏感）与
+    // Anthropic 客户端用的 `x-api-key:`。
+    let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+        });
+    let given = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
         .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(bearer)
         .unwrap_or("");
     if given == key.trim() {
         Ok(())
@@ -1052,24 +1211,128 @@ fn authorize(st: &GatewayState, headers: &HeaderMap) -> Result<(), Response> {
 
 /// 会话 id：客户端给了就用；没有就从请求内容算一个稳定的。
 pub fn session_id(headers: &HeaderMap, body: &Value) -> String {
-    for name in ["x-opencode-session", "x-session-id", "x-request-id"] {
+    // 注意：不能用 x-request-id——它每请求唯一，用它粘性永远命不中。
+    for name in ["x-opencode-session", "x-session-id"] {
         if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok())
             && !v.trim().is_empty()
         {
             return v.trim().to_string();
         }
     }
-    // 同一个会话的请求体通常只追加消息：对第一条 user 消息取哈希最稳。
-    let seed = body
-        .get("messages")
-        .and_then(|m| m.as_array())
-        .and_then(|a| a.iter().find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user")))
-        .map(|m| m.to_string())
-        .unwrap_or_else(|| body.to_string());
+    // 同一个会话的请求体通常只追加消息：对首条用户内容取哈希最稳（每轮不变）。
+    // 三种协议形状都找：chat/messages 的 `messages`、Responses 的 `input`。
+    let seed = first_user_text(body).unwrap_or_else(|| body.to_string());
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     seed.hash(&mut h);
     format!("gw-{:016x}", h.finish())
+}
+
+/// 请求体里的第一段用户文本（拼法随协议不同）；找不到返回 None。
+fn first_user_text(body: &Value) -> Option<String> {
+    fn text_of(content: &Value) -> Option<String> {
+        if let Some(s) = content.as_str() {
+            return Some(s.to_string());
+        }
+        let arr = content.as_array()?;
+        let mut out = String::new();
+        for part in arr {
+            for key in ["text", "input_text"] {
+                if let Some(t) = part.get(key).and_then(|v| v.as_str()) {
+                    out.push_str(t);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+    fn first_in(items: &[Value]) -> Option<String> {
+        // 先找明确 role=user 的；找不到再退第一条带 content 的。
+        items
+            .iter()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+            .and_then(|m| m.get("content"))
+            .and_then(text_of)
+            .or_else(|| {
+                items
+                    .iter()
+                    .find_map(|m| m.get("content"))
+                    .and_then(text_of)
+            })
+    }
+    if let Some(msgs) = body.get("messages").and_then(|m| m.as_array())
+        && let Some(t) = first_in(msgs)
+    {
+        return Some(t);
+    }
+    match body.get("input") {
+        Some(Value::String(s)) => return Some(s.clone()),
+        Some(Value::Array(items)) => {
+            if let Some(t) = first_in(items) {
+                return Some(t);
+            }
+        }
+        _ => {}
+    }
+    body.get("prompt")
+        .and_then(|p| p.as_str())
+        .map(str::to_string)
+}
+
+/// 403 的正文若明显是鉴权/订阅类问题（如 key 失效），同组每个成员用的都是
+/// 同一把上游 key，逐个重试没有意义；区域限制类 403 不在此列，照常转移。
+fn looks_like_auth_error(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "invalid api key",
+        "invalid_api_key",
+        "incorrect api key",
+        "unauthorized",
+        "authentication",
+        "no subscription",
+        "subscription required",
+        "insufficient_quota",
+        "api key not valid",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// 上游错误的最终响应：状态码原样、正文限长透传（能解析成 JSON 就保持 JSON），
+/// 并保留 Retry-After / request-id——下游 SDK 的错误解析和重试退避都靠这些。
+fn upstream_error_response(
+    code: u16,
+    bytes: Vec<u8>,
+    content_type: Option<axum::http::HeaderValue>,
+    retry_after: Option<axum::http::HeaderValue>,
+    req_id: Option<axum::http::HeaderValue>,
+) -> Response {
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut out = if serde_json::from_slice::<Value>(&bytes).is_ok() {
+        let mut r = Response::new(Body::from(bytes));
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        r
+    } else {
+        let mut r = error_response(
+            status,
+            "upstream_error",
+            &truncate(&String::from_utf8_lossy(&bytes), 400),
+        );
+        if let Some(ct) = content_type {
+            r.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
+        r
+    };
+    *out.status_mut() = status;
+    if let Some(v) = retry_after {
+        out.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    if let Some(v) = req_id {
+        out.headers_mut().insert("x-request-id", v);
+    }
+    out
 }
 
 fn error_response(status: StatusCode, kind: &str, message: &str) -> Response {
@@ -1102,6 +1365,9 @@ mod tests {
             metrics_version: std::sync::atomic::AtomicU64::new(0),
             metrics_writes: std::sync::atomic::AtomicU64::new(0),
             seq: std::sync::atomic::AtomicU64::new(0),
+            update_lock: Mutex::new(()),
+            catalog_stale: std::sync::atomic::AtomicBool::new(false),
+            metrics_io: Arc::new(Mutex::new(())),
         })
     }
 
@@ -1202,7 +1468,7 @@ mod tests {
     #[tokio::test]
     async fn config_hot_update_applies_immediately() {
         let st = state(GatewayConfig::default(), cat());
-        let mut cfg = st.config.read().unwrap().as_ref().clone();
+        let mut cfg = st.config.read().unwrap_or_else(|e| e.into_inner()).as_ref().clone();
         let g = cfg
             .groups
             .iter_mut()
@@ -1231,14 +1497,14 @@ mod tests {
         let cfg = GatewayConfig::default();
         let listen = cfg.listen.clone();
         let st = state(cfg, cat());
-        let mut next = st.config.read().unwrap().as_ref().clone();
+        let mut next = st.config.read().unwrap_or_else(|e| e.into_inner()).as_ref().clone();
         next.listen = "127.0.0.1:9999".into();
         next.enabled = false;
 
         let notes = st.update_config(next).unwrap();
         assert!(notes.iter().any(|n| n.contains("监听地址")));
         assert!(notes.iter().any(|n| n.contains("停用")));
-        let runtime = st.config.read().unwrap();
+        let runtime = st.config.read().unwrap_or_else(|e| e.into_inner());
         assert!(runtime.enabled);
         assert_eq!(runtime.listen, listen);
     }

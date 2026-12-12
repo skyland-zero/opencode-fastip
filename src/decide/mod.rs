@@ -105,11 +105,14 @@ pub struct Current {
 }
 
 /// 从候选池里挑出最优的合格样本（按 colo 偏好 + rank/score），不考虑当前绑定/节流。
+///
+/// 门槛按配置注释的口径：`max_ttfb_ms` 是 EMA 上限（不是含抖动惩罚的 score），
+/// 与探测阶段的过滤一致，否则会被抖动折半二次过滤掉本该合格的样本。
 pub fn best_eligible(pool: &[Sample], cfg: &Config) -> Option<Sample> {
     pool.iter()
         .filter(|s| rules::colo_allowed(&s.colo, &cfg.colos))
         .filter(|s| s.jitter_ms <= cfg.max_jitter_ms)
-        .filter(|s| s.score_ms() <= cfg.max_ttfb_ms)
+        .filter(|s| s.ema_ms <= cfg.max_ttfb_ms)
         .min_by_key(|s| (rules::colo_rank(&s.colo, &cfg.colos), s.rank_ms(), s.score_ms()))
         .cloned()
 }
@@ -123,7 +126,7 @@ pub fn decide(current: Option<&Current>, pool: &[Sample], cfg: &Config) -> Decis
         .iter()
         .filter(|s| rules::colo_allowed(&s.colo, &cfg.colos))
         .filter(|s| s.jitter_ms <= cfg.max_jitter_ms)
-        .filter(|s| s.score_ms() <= cfg.max_ttfb_ms)
+        .filter(|s| s.ema_ms <= cfg.max_ttfb_ms)
         .collect();
 
     if allowed.is_empty() {
@@ -186,7 +189,10 @@ pub fn decide(current: Option<&Current>, pool: &[Sample], cfg: &Config) -> Decis
         cfg.switch_ratio,
         cfg.switch_min_ms,
     );
-    let degraded = cur.score_ms > cfg.degrade_ms && cur.consecutive_bad >= cfg.consecutive_bad;
+    // 劣化分支也必须要求新候选确实更好：只因当前慢就随便换一个更差的 IP 是负优化。
+    let degraded = cur.score_ms > cfg.degrade_ms
+        && cur.consecutive_bad >= cfg.consecutive_bad
+        && best.rank_ms() < cur.rank_ms;
     if significantly || degraded {
         if cur.consecutive_better + 1 < cfg.switch_confirm {
             return Decision::Keep(KeepReason::AwaitingConfirmation);
@@ -379,6 +385,15 @@ mod tests {
             }
             _ => panic!("应立刻切换"),
         }
+    }
+
+    #[test]
+    fn degradation_does_not_switch_to_a_worse_ip() {
+        let mut cur = current("a", "SIN", 900);
+        cur.consecutive_bad = 2;
+        let pool = vec![sample("b", "SIN", 950)]; // 比当前还差
+        let d = decide(Some(&cur), &pool, &slow_cfg());
+        assert_eq!(d, Decision::Keep(KeepReason::NotSignificant));
     }
 
     /// 劣化分支的现实场景：所有候选都慢（超过默认 max_ttfb_ms），

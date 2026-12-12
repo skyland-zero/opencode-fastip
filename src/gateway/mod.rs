@@ -111,6 +111,9 @@ pub fn start_default() {
         .name("gateway".into())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
+                // 网关是单用户本地代理转发，IO 为主：2 个 worker 足够。
+                // 默认按 CPU 核数起 12 个只多占线程栈和运行时内存。
+                .worker_threads(2)
                 .enable_all()
                 .build()
             {

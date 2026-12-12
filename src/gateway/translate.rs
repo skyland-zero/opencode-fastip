@@ -27,15 +27,16 @@ pub fn pick_upstream_protocol(
     if native_supports(downstream) {
         return Some(downstream.to_string());
     }
-    // 先看推荐/优先级里有没有原生支持且可转换的
+    // 与 `ModelEntry::best_api` 同一口径：用户配置的 protocol_priority 优先，
+    // 推荐协议其次，最后才是硬编码兜底顺序（保证 advertised 与实际选择一致）。
     let mut candidates: Vec<String> = Vec::new();
-    if !recommended.is_empty() {
-        candidates.push(recommended.to_string());
-    }
     for p in priority {
         if !candidates.iter().any(|x| x == p) {
             candidates.push(p.clone());
         }
+    }
+    if !recommended.is_empty() && !candidates.iter().any(|x| x == recommended) {
+        candidates.push(recommended.to_string());
     }
     for p in ["responses", "chat-completions", "messages"] {
         if !candidates.iter().any(|x| x == p) {
@@ -119,11 +120,73 @@ pub struct SseState {
     pub resp_text_buf: String,
     pub resp_tool_calls: std::collections::BTreeMap<usize, (String, String, String)>, // idx -> (id,name,args)
     pub resp_tool_open: std::collections::BTreeSet<usize>,
+    /// finish 已到但 usage 还没到（OpenAI 把 usage 放在单独的尾 chunk）：
+    /// 先把条目收好，`response.completed` 等 usage 或 [DONE] 再发。
+    pub resp_pending_finish: Option<String>,
+    pub resp_pending_usage: Option<Value>,
+    pub resp_items_closed: bool,
+    // chat -> messages direction
+    pub anth_started: bool,
+    pub anth_closed: bool,
+    pub anth_text_block: Option<usize>,
+    /// chat tool index -> (call_id, name, anthropic block 索引；usize::MAX = 还没开块)
+    pub anth_tool_blocks: std::collections::BTreeMap<usize, (String, String, usize)>,
+    pub anth_next_block: usize,
+    pub anth_open_blocks: std::collections::BTreeSet<usize>,
+    pub anth_pending_finish: Option<String>,
+    pub anth_input_tokens: u64,
+    pub anth_output_tokens: u64,
+    /// messages -> chat 方向从 message_start 抄下来的输入 token 数。
+    pub input_tokens: u64,
+    /// 跨 chunk 切断的 UTF-8 尾巴。
+    pending_bytes: Vec<u8>,
 }
 
 impl SseState {
+    /// 增量解码：chunk 可能在多字节字符中间切断（TCP 分片），尾巴留到下一块拼，
+    /// 否则中文输出会被打成替换字符。真正非法的字节才替换成 U+FFFD。
     pub fn push(&mut self, chunk: &[u8]) {
-        self.buffer.push_str(&String::from_utf8_lossy(chunk));
+        self.pending_bytes.extend_from_slice(chunk);
+        loop {
+            match std::str::from_utf8(&self.pending_bytes) {
+                Ok(s) => {
+                    self.buffer.push_str(s);
+                    self.pending_bytes.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let s = String::from_utf8_lossy(&self.pending_bytes[..valid]).into_owned();
+                        self.buffer.push_str(&s);
+                    }
+                    match e.error_len() {
+                        // 不完整序列在尾部：留着等下一块。
+                        None => {
+                            self.pending_bytes.drain(..valid);
+                            break;
+                        }
+                        Some(bad) => {
+                            self.buffer.push('\u{FFFD}');
+                            let drop_n = (valid + bad).min(self.pending_bytes.len());
+                            self.pending_bytes.drain(..drop_n);
+                            if self.pending_bytes.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 流结束时把残余的未解码尾巴按 lossy 落进缓冲。
+    pub fn flush_pending(&mut self) {
+        if !self.pending_bytes.is_empty() {
+            let s = String::from_utf8_lossy(&self.pending_bytes).into_owned();
+            self.buffer.push_str(&s);
+            self.pending_bytes.clear();
+        }
     }
 
     pub fn next_event(&mut self) -> Option<String> {
@@ -149,6 +212,16 @@ impl SseState {
                     return Some(d);
                 }
                 continue;
+            }
+            // 永不结尾的事件不能无限吃内存：超限时丢掉最旧的一段，对齐到行边界。
+            const MAX_BUFFER: usize = 1024 * 1024;
+            if self.buffer.len() > MAX_BUFFER {
+                match self.buffer.rfind('\n') {
+                    Some(pos) if pos > 0 => {
+                        self.buffer.drain(..=pos);
+                    }
+                    _ => self.buffer.clear(),
+                }
             }
             return None;
         }
@@ -179,14 +252,20 @@ fn sse_data(v: &Value) -> String {
 fn translate_sse_event(from: &str, to: &str, st: &mut SseState, data: &str) -> Vec<String> {
     if data.trim() == "[DONE]" {
         match (from, to) {
-            ("responses", "chat-completions") => { st.done = true; return vec!["data: [DONE]".to_string()]; }
             ("chat-completions", "responses") => {
                 if st.done { return vec![]; }
-                st.done = true;
                 return chat_done_to_responses(st);
             }
-            ("messages", "chat-completions") => { st.done = true; return vec!["data: [DONE]".to_string()]; }
-            _ => { st.done = true; return vec!["data: [DONE]".to_string()]; }
+            ("chat-completions", "messages") => {
+                if st.anth_closed { return vec![]; }
+                return anth_finish(st);
+            }
+            _ => {
+                // 完成事件已发过时别再重复 [DONE]（部分上游在 response.completed 后还补一个）。
+                if st.done { return vec![]; }
+                st.done = true;
+                return vec!["data: [DONE]".to_string()];
+            }
         }
     }
     let Ok(v) = serde_json::from_str::<Value>(data) else {
@@ -197,7 +276,7 @@ fn translate_sse_event(from: &str, to: &str, st: &mut SseState, data: &str) -> V
         ("responses", "chat-completions") => responses_event_to_chat(st, &v),
         ("chat-completions", "responses") => chat_event_to_responses(st, &v),
         ("messages", "chat-completions") => messages_event_to_chat(st, &v),
-        ("chat-completions", "messages") => vec![sse_data(&v)],
+        ("chat-completions", "messages") => chat_event_to_messages(st, &v),
         _ => vec![sse_data(&v)],
     }
 }
@@ -229,7 +308,18 @@ fn chat_event_to_responses(st: &mut SseState, v: &Value) -> Vec<String> {
     }
 
     let choice = v.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first());
-    let Some(choice) = choice else { return out; };
+    let Some(choice) = choice else {
+        // 只有 usage 的尾 chunk（finish 之后）：把欠的 response.completed 补上，
+        // 否则下游 Responses 客户端只会看到 usage=null 时的零值。
+        if let Some(u) = v.get("usage").filter(|u| !u.is_null()).cloned() {
+            if let Some(finish) = st.resp_pending_finish.take() {
+                out.extend(emit_resp_completed(st, &finish, Some(&u)));
+            } else {
+                st.resp_pending_usage = Some(u);
+            }
+        }
+        return out;
+    };
     let delta = choice.get("delta").cloned().unwrap_or_default();
     let finish = choice.get("finish_reason").and_then(|s| s.as_str());
 
@@ -303,7 +393,12 @@ fn chat_event_to_responses(st: &mut SseState, v: &Value) -> Vec<String> {
     out
 }
 
-fn chat_finish_to_responses(st: &mut SseState, v: &Value, finish: &str) -> Vec<String> {
+/// 收尾已打开的条目（text/message/tool 的 done 事件）；只做一次。
+fn close_resp_items(st: &mut SseState) -> Vec<String> {
+    if st.resp_items_closed {
+        return Vec::new();
+    }
+    st.resp_items_closed = true;
     let mut out = Vec::new();
     if st.resp_text_open {
         out.push(resp_event("response.output_text.done", &json!({
@@ -336,8 +431,13 @@ fn chat_finish_to_responses(st: &mut SseState, v: &Value, finish: &str) -> Vec<S
         }
     }
 
+    out
+}
+
+/// 发出真正的 `response.completed`（含 usage）并以 [DONE] 收尾。
+fn emit_resp_completed(st: &mut SseState, finish: &str, usage: Option<&Value>) -> Vec<String> {
+    let mut out = Vec::new();
     let status = match finish { "length" => "incomplete", _ => "completed" };
-    let usage = v.get("usage").cloned();
     let mut resp = json!({
         "type":"response.completed",
         "response":{
@@ -362,12 +462,35 @@ fn chat_finish_to_responses(st: &mut SseState, v: &Value, finish: &str) -> Vec<S
     out
 }
 
+/// finish 到达时的收尾：条目立刻收好；usage 在同一 chunk 就带 completed，
+/// 不在则先欠着（等 usage-only 尾 chunk 或 [DONE] 时补发）。
+fn chat_finish_to_responses(st: &mut SseState, v: &Value, finish: &str) -> Vec<String> {
+    let mut out = close_resp_items(st);
+    match v.get("usage").filter(|u| !u.is_null()) {
+        Some(u) => {
+            let u = u.clone();
+            out.extend(emit_resp_completed(st, finish, Some(&u)));
+        }
+        None => {
+            st.resp_pending_finish = Some(finish.to_string());
+        }
+    }
+    out
+}
+
 fn chat_done_to_responses(st: &mut SseState) -> Vec<String> {
     if st.done {
-        return vec!["data: [DONE]".to_string()];
+        return vec![];
     }
-    // upstream ended without explicit finish_reason; close gracefully
-    chat_finish_to_responses(st, &json!({}), "stop")
+    // 上游没给 finish 就直接结束：条目收好，completed 用上欠的 usage 补发。
+    let mut out = Vec::new();
+    if !st.resp_items_closed {
+        out.extend(close_resp_items(st));
+    }
+    let finish = st.resp_pending_finish.take().unwrap_or_else(|| "stop".to_string());
+    let usage = st.resp_pending_usage.take();
+    out.extend(emit_resp_completed(st, &finish, usage.as_ref()));
+    out
 }
 
 fn responses_event_to_chat(st: &mut SseState, v: &Value) -> Vec<String> {
@@ -433,10 +556,11 @@ fn responses_event_to_chat(st: &mut SseState, v: &Value) -> Vec<String> {
             });
             vec![sse_data(&chunk)]
         }
-        "response.completed" => {
+        "response.completed" | "response.incomplete" => {
             let resp = v.get("response").cloned().unwrap_or_default();
             let has_tool = resp.get("output").and_then(|o| o.as_array()).map(|a| a.iter().any(|i| i.get("type").and_then(|t| t.as_str()) == Some("function_call"))).unwrap_or(false);
-            let finish = if has_tool { "tool_calls" } else { "stop" };
+            // incomplete = 被 max_tokens 等截断：给下游一个 length 的 finish，别让它干等。
+            let finish = if typ == "response.incomplete" { "length" } else if has_tool { "tool_calls" } else { "stop" };
             let usage = resp.get("usage").cloned();
             let mut chunk = json!({
                 "id": if st.id.is_empty() { resp.get("id").cloned().unwrap_or(json!("chatcmpl")) } else { json!(st.id.clone()) },
@@ -480,6 +604,10 @@ fn messages_event_to_chat(st: &mut SseState, v: &Value) -> Vec<String> {
             if let Some(m) = v.get("message") {
                 if let Some(id) = m.get("id").and_then(|s| s.as_str()) { st.id = id.to_string(); }
                 if let Some(model) = m.get("model").and_then(|s| s.as_str()) { st.model = model.to_string(); }
+                // 抄下输入 token 数，message_delta 时别再写死 0。
+                if let Some(u) = m.get("usage") {
+                    st.input_tokens = u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                }
             }
             let chunk = json!({"id":st.id.clone(),"object":"chat.completion.chunk","created":crate::log::now_ms()/1000,"model":st.model.clone(),"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]});
             st.saw_role = true;
@@ -520,7 +648,7 @@ fn messages_event_to_chat(st: &mut SseState, v: &Value) -> Vec<String> {
             let stop = v.get("delta").and_then(|d| d.get("stop_reason")).and_then(|s| s.as_str());
             let finish = match stop { Some("end_turn")|Some("stop_sequence") => "stop", Some("max_tokens")=>"length", Some("tool_use")=>"tool_calls", _=>"stop" };
             let mut chunk = json!({"id":st.id.clone(),"object":"chat.completion.chunk","created":crate::log::now_ms()/1000,"model":st.model.clone(),"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
-            if let Some(u) = v.get("usage") { chunk["usage"] = json!({"prompt_tokens":0,"completion_tokens":u.get("output_tokens").cloned().unwrap_or(json!(0)),"total_tokens":u.get("output_tokens").cloned().unwrap_or(json!(0))}); }
+            if let Some(u) = v.get("usage") { let out_tok = u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0); chunk["usage"] = json!({"prompt_tokens":st.input_tokens,"completion_tokens":out_tok,"total_tokens":st.input_tokens.saturating_add(out_tok)}); }
             vec![sse_data(&chunk)]
         }
         "message_stop" => { st.done = true; vec!["data: [DONE]".to_string()] }
@@ -528,6 +656,194 @@ fn messages_event_to_chat(st: &mut SseState, v: &Value) -> Vec<String> {
     }
 }
 
+
+fn anth_event(name: &str, data: &Value) -> String {
+    format!("event: {name}\ndata: {data}")
+}
+
+fn anth_close_block(st: &mut SseState, out: &mut Vec<String>, idx: usize) {
+    if st.anth_open_blocks.remove(&idx) {
+        out.push(anth_event("content_block_stop", &json!({"type":"content_block_stop","index":idx})));
+    }
+    if st.anth_text_block == Some(idx) {
+        st.anth_text_block = None;
+    }
+}
+
+fn anth_close_all(st: &mut SseState, out: &mut Vec<String>) {
+    let open: Vec<usize> = st.anth_open_blocks.iter().cloned().collect();
+    for idx in open {
+        anth_close_block(st, out, idx);
+    }
+}
+
+/// chat 流的终态合成：关块 -> message_delta（带 stop_reason/usage）-> message_stop。
+/// finish 已到只是 usage 没到时由这里（或 usage 尾 chunk）触发，只发一次。
+fn anth_finish(st: &mut SseState) -> Vec<String> {
+    if st.anth_closed || !st.anth_started {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    anth_close_all(st, &mut out);
+    let finish = st.anth_pending_finish.take().unwrap_or_else(|| "stop".to_string());
+    let stop_reason = match finish.as_str() {
+        "length" => "max_tokens",
+        "tool_calls" => "tool_use",
+        "content_filter" => "stop_sequence",
+        _ => "end_turn",
+    };
+    out.push(anth_event(
+        "message_delta",
+        &json!({"type":"message_delta","delta":{"stop_reason":stop_reason,"stop_sequence":null},"usage":{"output_tokens":st.anth_output_tokens}}),
+    ));
+    out.push(anth_event("message_stop", &json!({"type":"message_stop"})));
+    st.anth_closed = true;
+    st.done = true;
+    out
+}
+
+/// chat-completions 的 SSE chunk -> Anthropic Messages 事件流。
+fn chat_event_to_messages(st: &mut SseState, v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(id) = v.get("id").and_then(|s| s.as_str()) { if !id.is_empty() { st.id = id.to_string(); } }
+    if let Some(m) = v.get("model").and_then(|s| s.as_str()) { if !m.is_empty() { st.model = m.to_string(); } }
+    if let Some(c) = v.get("created").and_then(|n| n.as_u64()) { if c > 0 { st.created = c; } }
+
+    if !st.anth_started {
+        st.anth_started = true;
+        out.push(anth_event("message_start", &json!({
+            "type":"message_start",
+            "message":{
+                "id": if st.id.is_empty() { format!("msg_{}", crate::log::now_ms()) } else { st.id.clone() },
+                "type":"message","role":"assistant","model":st.model.clone(),"content":[],
+                "stop_reason":null,"stop_sequence":null,
+                "usage":{"input_tokens":st.anth_input_tokens,"output_tokens":0}
+            }
+        })));
+    }
+
+    // usage 可能在 finish 同 chunk，也可能在尾 chunk；记下来，先到的不急着收尾。
+    let has_usage = v.get("usage").filter(|u| !u.is_null()).is_some();
+    if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+        st.anth_input_tokens = u.get("prompt_tokens").and_then(|n| n.as_u64()).unwrap_or(st.anth_input_tokens);
+        st.anth_output_tokens = u.get("completion_tokens").and_then(|n| n.as_u64()).unwrap_or(st.anth_output_tokens);
+        if st.anth_pending_finish.is_some() {
+            out.extend(anth_finish(st));
+            return out;
+        }
+    }
+
+    let Some(choice) = v.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
+        return out;
+    };
+    let delta = choice.get("delta").cloned().unwrap_or_default();
+
+    if let Some(text) = delta.get("content").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
+        let text = text.to_string();
+        if st.anth_text_block.is_none() {
+            anth_close_all(st, &mut out);
+            let idx = st.anth_next_block;
+            st.anth_next_block += 1;
+            st.anth_text_block = Some(idx);
+            st.anth_open_blocks.insert(idx);
+            out.push(anth_event("content_block_start", &json!({"type":"content_block_start","index":idx,"content_block":{"type":"text","text":""}})));
+        }
+        let idx = st.anth_text_block.unwrap_or(0);
+        out.push(anth_event("content_block_delta", &json!({"type":"content_block_delta","index":idx,"delta":{"type":"text_delta","text":text}})));
+    }
+
+    if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+        for tc in tcs {
+            let cidx = tc.get("index").and_then(|n| n.as_u64()).unwrap_or(0) as usize;
+            {
+                let entry = st
+                    .anth_tool_blocks
+                    .entry(cidx)
+                    .or_insert_with(|| (String::new(), String::new(), usize::MAX));
+                if let Some(id) = tc.get("id").and_then(|s| s.as_str()) {
+                    if !id.is_empty() { entry.0 = id.to_string(); }
+                }
+                if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(|s| s.as_str()) {
+                    if !name.is_empty() { entry.1.push_str(name); }
+                }
+            }
+            let (call_id, name, block_idx) = st
+                .anth_tool_blocks
+                .get(&cidx)
+                .cloned()
+                .unwrap_or_default();
+            if block_idx == usize::MAX && !call_id.is_empty() && !name.is_empty() {
+                if let Some(tidx) = st.anth_text_block {
+                    anth_close_block(st, &mut out, tidx);
+                }
+                let bidx = st.anth_next_block;
+                st.anth_next_block += 1;
+                if let Some(entry) = st.anth_tool_blocks.get_mut(&cidx) {
+                    entry.2 = bidx;
+                }
+                st.anth_open_blocks.insert(bidx);
+                out.push(anth_event("content_block_start", &json!({"type":"content_block_start","index":bidx,"content_block":{"type":"tool_use","id":call_id,"name":name,"input":{}}})));
+            }
+            if let Some(args) = tc.get("function").and_then(|f| f.get("arguments")).and_then(|s| s.as_str()) {
+                if !args.is_empty() {
+                    let bidx = st.anth_tool_blocks.get(&cidx).map(|e| e.2).unwrap_or(usize::MAX);
+                    if bidx != usize::MAX {
+                        out.push(anth_event("content_block_delta", &json!({"type":"content_block_delta","index":bidx,"delta":{"type":"input_json_delta","partial_json":args}})));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(finish) = choice.get("finish_reason").and_then(|s| s.as_str()) {
+        let finish = finish.to_string();
+        anth_close_all(st, &mut out);
+        st.anth_pending_finish = Some(finish);
+        if has_usage {
+            out.extend(anth_finish(st));
+        }
+    }
+    out
+}
+
+/// 上游流结束时的收尾：把残余缓冲当最后一个事件处理，再按方向合成终态。
+/// 没有这步，结尾没跟空行的事件会被静默丢掉、下游也等不到终止信号。
+pub fn finish_sse(from: &str, to: &str, st: &mut SseState) -> Vec<u8> {
+    if from == to {
+        return Vec::new();
+    }
+    st.flush_pending();
+    let mut lines: Vec<String> = Vec::new();
+    while let Some(event) = st.next_event() {
+        lines.extend(translate_sse_event(from, to, st, &event));
+    }
+    if !st.buffer.trim().is_empty() {
+        let tail = st.buffer.clone();
+        if let Some(data) = extract_sse_data(&tail) {
+            lines.extend(translate_sse_event(from, to, st, &data));
+        }
+        st.buffer.clear();
+    }
+    match (from, to) {
+        ("chat-completions", "responses") if !st.done => {
+            lines.extend(chat_done_to_responses(st));
+        }
+        ("chat-completions", "messages") if !st.anth_closed => {
+            lines.extend(anth_finish(st));
+        }
+        ("responses", "chat-completions") | ("messages", "chat-completions") if !st.done => {
+            st.done = true;
+            lines.push("data: [DONE]".to_string());
+        }
+        _ => {}
+    }
+    let mut out = Vec::new();
+    for line in &lines {
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\n\n");
+    }
+    out
+}
 
 fn chat_to_responses(body: &Value) -> Result<Value, String> {
     let mut out = serde_json::Map::new();
@@ -1264,5 +1580,79 @@ mod tests {
         assert!(joined.contains("\"delta\":\"pong\""));
         assert!(joined.contains("response.completed"));
         assert!(joined.contains("[DONE]"));
+    }
+
+    #[test]
+    fn chat_sse_to_messages_text_and_tool() {
+        let mut st = SseState::default();
+        let chunks = [
+            r#"{"id":"msg_1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            r#"{"id":"msg_1","model":"m","choices":[{"index":0,"delta":{"content":"pong"},"finish_reason":null}]}"#,
+            r#"{"id":"msg_1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]},"finish_reason":null}]}"#,
+            r#"{"id":"msg_1","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":\"SF\"}"}}]},"finish_reason":null}]}"#,
+            r#"{"id":"msg_1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}"#,
+        ];
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend(translate_sse_event("chat-completions", "messages", &mut st, c));
+        }
+        out.extend(translate_sse_event("chat-completions", "messages", &mut st, "[DONE]"));
+        let joined = out.join("\n");
+        assert!(joined.contains("event: message_start"), "{joined}");
+        assert!(joined.contains("\"type\":\"text\""), "{joined}");
+        assert!(joined.contains("\"text\":\"pong\""), "{joined}");
+        assert!(joined.contains("\"type\":\"tool_use\""), "{joined}");
+        assert!(joined.contains("get_weather"), "{joined}");
+        assert!(joined.contains("input_json_delta"), "{joined}");
+        assert!(joined.contains("\"stop_reason\":\"tool_use\""), "{joined}");
+        assert!(joined.contains("\"output_tokens\":3"), "{joined}");
+        assert!(joined.contains("event: message_stop"), "{joined}");
+        assert!(!joined.contains("[DONE]"), "messages 流不该有 [DONE]: {joined}");
+        // [DONE] 重发不重复发终态
+        let again = translate_sse_event("chat-completions", "messages", &mut st, "[DONE]");
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn sse_utf8_split_across_chunks_stays_intact() {
+        let raw = "data: {\"delta\":\"你好世界\"}\n\n";
+        let bytes = raw.as_bytes();
+        let split_at = bytes.iter().position(|b| *b >= 0x80).unwrap() + 1;
+        let mut st = SseState::default();
+        st.push(&bytes[..split_at]);
+        assert!(st.next_event().is_none());
+        st.push(&bytes[split_at..]);
+        let ev = st.next_event().expect("应拼出完整事件");
+        assert!(ev.contains("你好世界"), "{ev}");
+        assert!(!ev.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn finish_sse_flushes_unterminated_event_and_terminal() {
+        let mut st = SseState::default();
+        let out = translate_sse_chunk(
+            "responses",
+            "chat-completions",
+            &mut st,
+            br#"data: {"type":"response.output_text.delta","delta":"pong"}"#,
+        );
+        assert!(out.is_empty(), "没跟空行的事件先不发");
+        let tail = finish_sse("responses", "chat-completions", &mut st);
+        let text = String::from_utf8_lossy(&tail);
+        assert!(text.contains("pong"), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[test]
+    fn responses_incomplete_maps_to_length_finish() {
+        let mut st = SseState::default();
+        let out = translate_sse_event(
+            "responses",
+            "chat-completions",
+            &mut st,
+            r#"{"type":"response.incomplete","response":{"id":"r1","model":"m","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}"#,
+        );
+        let joined = out.join("\n");
+        assert!(joined.contains("\"finish_reason\":\"length\""), "{joined}");
     }
 }

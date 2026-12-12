@@ -66,9 +66,16 @@ impl Upstream {
             return Err(UpstreamError::NoKey);
         }
         let url = format!("{}/usage", self.base);
-        let resp = self.authed(self.direct.get(&url)).send().await?;
+        let resp = self
+            .authed(self.direct.get(&url))
+            .timeout(self.timeout)
+            .send()
+            .await?;
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let bytes = crate::gateway::upstream::read_capped(resp, 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         if !status.is_success() {
             return Err(UpstreamError::Status(
                 status.as_u16(),

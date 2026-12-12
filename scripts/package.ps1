@@ -71,6 +71,21 @@ if ($extraSections) {
         $text += "`r`n$extraSections"
     }
 }
+# 关键替换必须真的生效，静默失败的代价太高：装错权限级别、
+# 应用以管理员身份常驻、或计划任务没注册。
+if ($text -notmatch 'PrivilegesRequired=admin') {
+    throw '未能把 PrivilegesRequired 改为 admin（.iss 格式可能变了）'
+}
+if ($text -notmatch 'bootstrap-task\.ps1') {
+    throw '未能在安装脚本中注入 bootstrap-task.ps1 注册步骤'
+}
+if ($text -match 'nowait postinstall skipifsilent(?! runasoriginaluser)') {
+    throw '未能给安装后启动加 runasoriginaluser（应用可能以管理员身份运行）'
+}
+if ($text -notmatch '(?m)^OutputDir=\.\s*$') {
+    throw '未能把 OutputDir 改到 .\（产物路径会错位）'
+}
+
 [System.IO.File]::WriteAllText($iss, $text, (New-Object System.Text.UTF8Encoding($false)))
 
 $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue

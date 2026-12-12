@@ -51,6 +51,9 @@ pub struct Upstream {
     pub direct: Client,
     /// 走代理（没配代理时为 `None`）。
     pub proxied: Option<Client>,
+    /// 请求超时（配置里的秒数）：只对非流式请求与目录/额度请求生效；
+    /// 流式生成慢不是卡死，不设总上限，避免长回答到点被掐。
+    pub timeout: Duration,
 }
 
 impl Upstream {
@@ -61,10 +64,11 @@ impl Upstream {
         timeout: Duration,
     ) -> Result<Self, UpstreamError> {
         let tls = tls_config();
+        // 不设 client 级总超时：流式响应可能合法地持续很久。非流式与目录请求
+        // 在请求点单独用 `.timeout(self.timeout)` 限时。
         let make = |proxy: Option<&ProxyConfig>| -> Result<Client, reqwest::Error> {
             let mut b = Client::builder()
                 .user_agent(concat!("opencode-fastip-gateway/", env!("CARGO_PKG_VERSION")))
-                .timeout(timeout)
                 .connect_timeout(Duration::from_secs(15))
                 .use_preconfigured_tls(tls.clone());
             if let Some(p) = proxy.filter(|p| p.available()) {
@@ -74,6 +78,9 @@ impl Upstream {
                     pr = pr.basic_auth(p.username.as_str(), p.password.as_str());
                 }
                 b = b.proxy(pr);
+            } else {
+                // 直连就是直连：不吃进程环境里的 HTTP(S)_PROXY。
+                b = b.no_proxy();
             }
             b.build()
         };
@@ -84,6 +91,7 @@ impl Upstream {
             key: key.trim().to_string(),
             direct,
             proxied,
+            timeout,
         })
     }
 
@@ -105,16 +113,24 @@ impl Upstream {
             return Err(UpstreamError::NoKey);
         }
         let url = format!("{}/models", self.base);
-        let resp = self.authed(self.direct.get(&url)).send().await?;
+        let resp = self
+            .authed(self.direct.get(&url))
+            .timeout(self.timeout)
+            .send()
+            .await?;
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let bytes = read_capped(resp, 64 * 1024).await.unwrap_or_default();
+            let body = String::from_utf8_lossy(&bytes);
             return Err(UpstreamError::Status(
                 status.as_u16(),
                 truncate(&body, 400),
             ));
         }
-        let body: Value = resp.json().await?;
+        let bytes = read_capped(resp, 16 * 1024 * 1024).await?;
+        let body: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            UpstreamError::Status(status.as_u16(), format!("目录 JSON 解析失败: {e}"))
+        })?;
         Ok(Catalog::parse(&body))
     }
 
@@ -143,13 +159,19 @@ impl Upstream {
             base.trim_end_matches('/'),
             protocol_path(protocol)
         );
-        let resp = self
+        let streaming = body
+            .get("stream")
+            .and_then(|s| s.as_bool())
+            .unwrap_or(false);
+        let mut rb = self
             .authed(self.client(proxy).post(&url))
             .header("x-opencode-session", session)
             .header("accept-encoding", "identity")
-            .json(body)
-            .send()
-            .await?;
+            .json(body);
+        if !streaming {
+            rb = rb.timeout(self.timeout);
+        }
+        let resp = rb.send().await?;
         Ok(resp)
     }
 }
@@ -170,6 +192,21 @@ fn tls_config() -> rustls::ClientConfig {
                 .with_no_client_auth()
         })
         .clone()
+}
+
+/// 限长读响应体：最多读 `cap` 字节，超了就停（防上游异常时把内存吃光）。
+pub async fn read_capped(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, UpstreamError> {
+    let mut out = Vec::new();
+    while out.len() < cap {
+        match resp.chunk().await? {
+            Some(bytes) => {
+                let remain = cap - out.len();
+                out.extend_from_slice(&bytes[..bytes.len().min(remain)]);
+            }
+            None => break,
+        }
+    }
+    Ok(out)
 }
 
 /// 正文截断（日志与错误信息用）。

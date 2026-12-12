@@ -416,6 +416,9 @@ pub struct AppState {
     next_probe_at: Stored<u64>,
     consecutive_bad: Stored<u32>,
     consecutive_better: Stored<u32>,
+    /// `consecutive_better` 统计的是哪个候选 IP：候选换人时计数清零，
+    /// 「连续 N 轮确认」确认的必须是同一个 IP。
+    better_ip: Stored<Option<String>>,
     /// 已处理到的目录变化标记。
     catalog_sync_at: Stored<u64>,
     /// 上次刷新额度的时间。
@@ -449,6 +452,7 @@ impl AppState {
         let loaded = config::store::load_or_default(&Config::path());
         let cfg = loaded.config.clone();
         let created = loaded.created;
+        let recovered = loaded.recovered;
         let hosts = read_hosts();
         let ip = managed_ip(&hosts);
         let current = ip.map(|ip| CurrentInfo {
@@ -494,7 +498,7 @@ impl AppState {
             logs: signal(Vec::new()),
             log_level: signal(None),
             log_action: signal(None),
-            countdown: signal(cfg.interval_minutes * 60),
+            countdown: signal(cfg.interval_minutes.saturating_mul(60).max(60)),
             pause: signal(PauseUntil::None),
             task_ready: signal(elevate::task_status().is_ready()),
             last_error: signal(None),
@@ -528,6 +532,7 @@ impl AppState {
             next_probe_at: stored(crate::log::now_ms() + 5_000),
             consecutive_bad: stored(0),
             consecutive_better: stored(0),
+            better_ip: stored(None),
             catalog_sync_at: stored(0),
             gateway_usage_at: stored(0),
             breathing: stored(false),
@@ -543,6 +548,12 @@ impl AppState {
 
         if created {
             s.log(Level::Info, Action::Config, "首次启动，已写入默认配置");
+        } else if recovered {
+            s.log(
+                Level::Error,
+                Action::Config,
+                "配置文件损坏或不可读，已用默认配置启动（原文件已隔离为 .broken 或原样保留，请检查后改回）",
+            );
         } else {
             s.log(
                 Level::Info,
@@ -804,9 +815,9 @@ impl AppState {
                 format!("已修正越界字段: {}", fixed.join(", ")),
             );
         }
-        self.countdown
-            .set(cfg.interval_minutes.saturating_mul(60).max(60));
         self.config.set(cfg);
+        // 改间隔要立刻重排下一轮：只改 countdown 显示会被 tick 每秒算回旧的 next_probe_at。
+        self.schedule_next();
         self.log(Level::Info, Action::Config, "配置已保存");
     }
 
@@ -1229,10 +1240,15 @@ impl AppState {
                 Level::Apply,
                 true,
                 format!(
-                    "撤销 {} ✓ 恢复 {} 个文件（跳过 {}）",
+                    "撤销 {} ✓ 恢复 {} 个文件（跳过 {}）{}",
                     target.label(),
                     r.restored.len(),
-                    r.skipped
+                    r.skipped,
+                    if r.retained {
+                        "（仍有未撤内容，已保留接入记录，可再次撤销）"
+                    } else {
+                        ""
+                    }
                 ),
             ),
             Err(e) => (Level::Error, false, format!("撤销失败: {e}")),
@@ -1403,9 +1419,15 @@ impl AppState {
                 .map(|s| s.exit_summary());
             st.proxy.set(proxy.clone());
 
-            // 当前绑定的 IP 如果在本轮候选里，补上机房与延迟（hosts 里只有 IP）
+            // 当前绑定的 IP 如果在本轮候选里，补上机房与延迟（hosts 里只有 IP）。
+            // 它若慢到被门槛过滤也有 observed 里的新鲜观测可更新——否则当前分数
+            // 永远停在旧值，劣化判定永远看不见它变差。
             if let Some(cur) = st.current.get()
-                && let Some(hit) = report.samples.iter().find(|s| s.ip == cur.ip)
+                && let Some(hit) = report
+                    .samples
+                    .iter()
+                    .find(|s| s.ip == cur.ip)
+                    .or_else(|| report.observed.iter().find(|s| s.ip == cur.ip))
             {
                 // 跨轮再做一次 EMA：本轮样本只是观测值，当前分数要跟着走势走
                 let observed = hit.score_ms();
@@ -1444,6 +1466,12 @@ impl AppState {
     pub fn decide_and_maybe_apply(&self) {
         let cfg = self.config.get();
         let pool = self.candidates.get();
+        // 「连续确认」只对同一个候选计数：最优候选换人时清零重来。
+        let candidate_ip = decide::best_eligible(&pool, &cfg).map(|s| s.ip);
+        if self.better_ip.with(|v| v.clone()) != candidate_ip {
+            self.better_ip.with(|v| *v = candidate_ip);
+            self.consecutive_better.with(|n| *n = 0);
+        }
         let mut cur = self.current_input();
 
         // 两个计数器都在决策前更新，本轮就能看到「连续第 N 轮」
@@ -1576,6 +1604,7 @@ impl AppState {
                     st.phase.set(Phase::Idle);
                     st.consecutive_bad.with(|n| *n = 0);
                     st.consecutive_better.with(|n| *n = 0);
+                    st.better_ip.with(|v| *v = None);
                     st.show_toast(format!("已应用 {ip}"));
                 }
                 Ok(Err(e)) => {

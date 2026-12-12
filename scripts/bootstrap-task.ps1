@@ -94,9 +94,9 @@ $candidates = @(
     (Join-Path $PSScriptRoot '..\target\debug\apply-hosts.exe')
 ) | ForEach-Object { [System.IO.Path]::GetFullPath($_) }
 
-# 取最新构建的 helper：开发机上 release 往往比 debug 旧，固定按目录顺序挑会把旧 exe 装回去。
-$source = $candidates | Where-Object { Test-Path $_ } |
-    Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending | Select-Object -First 1
+# 按优先级取（打包产物 > release > debug），不按修改时间：
+# 开发机上一次临时 debug 构建刚好最新时，不能把调试版 helper 装进 Program Files。
+$source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $source) {
     Write-Host "找不到 apply-hosts.exe。先构建：" -ForegroundColor Red
     Write-Host "  cargo build --release --bin apply-hosts"

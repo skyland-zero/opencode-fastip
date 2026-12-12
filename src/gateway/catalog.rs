@@ -56,20 +56,28 @@ impl ModelEntry {
         }
         priority
             .iter()
-            .find(|p| self.apis.contains_key(*p))
+            .find(|p| self.supports(p))
             .cloned()
-            .or_else(|| self.apis.keys().next().cloned())
+            .or_else(|| {
+                self.apis
+                    .iter()
+                    .find(|(_, u)| !u.trim().is_empty())
+                    .map(|(p, _)| p.clone())
+            })
             .unwrap_or_else(|| "chat-completions".to_string())
     }
 
     /// 这个协议能否原样转发给该模型：由调用方选的入口决定，不再猜测。
     ///
     /// 目录没写 `apis`（通用 OpenAI 兼容网关）时只认 chat-completions。
+    /// `base_url` 为空的协议不算支持（否则会误退到上游根地址拼路径）。
     pub fn supports(&self, protocol: &str) -> bool {
         if self.apis.is_empty() {
             return protocol == "chat-completions";
         }
-        self.apis.contains_key(protocol)
+        self.apis
+            .get(protocol)
+            .is_some_and(|u| !u.trim().is_empty())
     }
 
     /// 输入输出都不要钱才算免费（与上游的 `free` 标记一致）。
@@ -132,7 +140,15 @@ impl ModelEntry {
             }
         }
 
-        let priced = text_cost.is_object() || pricing.is_object();
+        // priced 要求输入、输出两侧的价格都明确给出；只给一侧（或 `cost.text: {}`）
+        // 不算有价格信息，避免被 `is_free` 误判成免费。
+        let priced = if text_cost.is_object() {
+            input.get("price").is_some() && output.get("price").is_some()
+        } else if pricing.is_object() {
+            pricing.get("prompt").is_some() && pricing.get("completion").is_some()
+        } else {
+            false
+        };
         Some(Self {
             name: v
                 .get("name")
@@ -251,7 +267,7 @@ impl Catalog {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(p, serde_json::to_string_pretty(self)?)
+        hosts_core::write_atomic(&p, &serde_json::to_string_pretty(self)?)
     }
 }
 

@@ -11,7 +11,7 @@ mod pending;
 mod validate;
 
 pub use block::{BEGIN_MARKER, END_MARKER, HostsEntry, extract_block, render_block};
-pub use file::{apply, read_best_effort, write_atomic};
+pub use file::{apply, read_best_effort, write_atomic, write_atomic_bytes};
 pub use merge::{BlockAction, MergeOutcome, merge};
 pub use pending::{ApplyResult, Pending};
 pub use validate::{

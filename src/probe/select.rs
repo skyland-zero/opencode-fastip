@@ -28,8 +28,12 @@ pub fn select_fine_candidates<T: Clone>(alive: &[(T, u32)], k: usize) -> Vec<(T,
         return sorted;
     }
 
-    let spread = sorted.last().map(|(_, ms)| *ms).unwrap_or(0)
-        - sorted.first().map(|(_, ms)| *ms).unwrap_or(0);
+    // 用 p10..p90 的跨度判「有没有区分度」：单个离群高延迟（或极低）会把
+    // max-min 拉大、骗过退化判定，让代理场景误走「取最快」分支丢了覆盖面。
+    let n = sorted.len();
+    let lo = sorted[n / 10].1;
+    let hi = sorted[(n * 9) / 10].1;
+    let spread = hi.saturating_sub(lo);
 
     if spread >= DEGENERATE_SPREAD_MS {
         // 有区分度：直接取最快的 k 个
@@ -38,7 +42,6 @@ pub fn select_fine_candidates<T: Clone>(alive: &[(T, u32)], k: usize) -> Vec<(T,
     }
 
     // 无区分度：等距抽样，覆盖整个列表（也就是覆盖所有网段）
-    let n = sorted.len();
     (0..k)
         .map(|i| {
             // i * n / k，保证不重复且覆盖两端

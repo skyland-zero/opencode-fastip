@@ -126,6 +126,49 @@ fn collapsed_duplicate_blocks() {
 }
 
 #[test]
+fn removes_alias_and_ipv6_foreign_lines() {
+    let hostile = format!(
+        "{SAMPLE}1.2.3.4 example.com opencode.ai\n::1 opencode.ai\n9.9.9.9 other.example opencode.ai # pin\n"
+    );
+    let out = merge(&hostile, &ours());
+    assert_eq!(out.removed_foreign, 3);
+    assert!(!out.content.contains("1.2.3.4 example.com"));
+    assert!(!out.content.contains("::1"));
+    assert!(out.content.contains("127.0.0.1 kubernetes.docker.internal"));
+}
+
+#[test]
+fn duplicate_block_is_reported_replaced_not_unchanged() {
+    // 条目没变、但文件里有两份块：必须报 Replaced，apply() 才不会跳过清理。
+    let one = merge(SAMPLE, &ours()).content;
+    let doubled = format!("{one}{}", render_block(&ours()));
+    let out = merge(&doubled, &ours());
+    assert_eq!(out.action, BlockAction::Replaced);
+    assert_eq!(out.content.matches("# >>> opencode-fastip").count(), 1);
+}
+
+#[test]
+fn non_utf8_hosts_bytes_survive_apply() {
+    // GBK 编码的中文注释不能在一次应用后变成替换字符。
+    let dir = std::env::temp_dir().join(format!("hosts-core-gbk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hosts = dir.join("hosts");
+    let mut raw: Vec<u8> = b"127.0.0.1 localhost\r\n# ".to_vec();
+    raw.extend_from_slice(&[0xB1, 0xB8, 0xD7, 0xA2]); // GBK「备注」
+    raw.extend_from_slice(b" test\r\n");
+    std::fs::write(&hosts, &raw).unwrap();
+
+    let backups = dir.join("backups");
+    let (action, _) = hosts_core::apply(&hosts, &ours(), Some(&backups), 5).unwrap();
+    assert_eq!(action, BlockAction::Inserted);
+    let after = std::fs::read(&hosts).unwrap();
+    // 原始 GBK 字节原样保留在那一行
+    assert!(after.windows(4).any(|w| w == [0xB1, 0xB8, 0xD7, 0xA2]), "{after:?}");
+    assert!(String::from_utf8_lossy(&after).contains("opencode.ai"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn handles_crlf_input() {
     let crlf = "127.0.0.1 localhost\r\n10.0.0.5 internal.corp.example\r\n";
     let out = merge(crlf, &ours());

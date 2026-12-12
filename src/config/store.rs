@@ -10,10 +10,22 @@ use super::Config;
 ///
 /// - 文件不存在 → 返回默认值，且 `created = true`
 /// - 文件损坏 → 备份成 `config.json.broken`，返回默认值，`recovered = true`
+/// 隔离坏配置：改名到 `.broken`（已有则加时间戳后缀，不覆盖上一份证据）。
+/// rename 失败（文件被占用）时原样留着——绝不删原文件，下次启动还找得到。
+fn quarantine(path: &Path) {
+    let mut broken = path.with_extension("json.broken");
+    if broken.exists() {
+        broken = path.with_extension(format!("json.broken-{}", crate::log::now_ms()));
+    }
+    let _ = fs::rename(path, &broken);
+}
+
 pub fn load_or_default(path: &Path) -> Loaded {
     if !path.exists() {
         let mut cfg = Config::default();
         let fixed = cfg.sanitize();
+        // 首次启动真的写一份默认配置（调用方日志写着「已写入默认配置」）。
+        let _ = save(path, &cfg);
         return Loaded {
             config: cfg,
             created: true,
@@ -34,15 +46,7 @@ pub fn load_or_default(path: &Path) -> Loaded {
                 }
             }
             Err(_) => {
-                // 损坏：留个证据再回默认
-                let broken = path.with_extension("json.broken");
-                if broken.exists() {
-                    let _ = fs::remove_file(&broken);
-                }
-                if fs::rename(path, &broken).is_err() {
-                    // Windows 上 rename 可能因占用失败；至少移走坏文件，避免每次都命中损坏内容。
-                    let _ = fs::remove_file(path);
-                }
+                quarantine(path);
                 let mut cfg = Config::default();
                 let fixed = cfg.sanitize();
                 Loaded {
@@ -54,6 +58,8 @@ pub fn load_or_default(path: &Path) -> Loaded {
             }
         },
         Err(_) => {
+            // 读不到（占用/权限）：原文件可能完好，不隔离也不删，只回默认值并标记 recovered，
+            // 调用方应提示用户——之后任何一次保存都会覆盖它，所以不能静默。
             let mut cfg = Config::default();
             let fixed = cfg.sanitize();
             Loaded {
@@ -84,7 +90,12 @@ pub fn save(path: &Path, cfg: &Config) -> std::io::Result<()> {
     let json = serde_json::to_string_pretty(cfg)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    let tmp: PathBuf = path.with_extension("json.tmp");
+    // 临时名带 pid+时间：两个实例同时保存不会共用一个 tmp 互相截断。
+    let tmp: PathBuf = path.with_extension(format!(
+        "json.tmp{}-{}",
+        std::process::id(),
+        crate::log::now_ms()
+    ));
     {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(json.as_bytes())?;

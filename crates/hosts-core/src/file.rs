@@ -24,6 +24,11 @@ pub fn read_best_effort(path: &Path) -> std::io::Result<String> {
 
 /// 原子写：写同目录临时文件 → flush → rename 覆盖。
 pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    write_atomic_bytes(path, content.as_bytes())
+}
+
+/// [`write_atomic`] 的字节版：给非 UTF-8 文件做字节保真往返用。
+pub fn write_atomic_bytes(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(
         ".{}.tmp{}",
@@ -35,7 +40,7 @@ pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 
     {
         let mut f = fs::File::create(&tmp)?;
-        f.write_all(content.as_bytes())?;
+        f.write_all(content)?;
         f.sync_all()?;
     }
 
@@ -58,10 +63,19 @@ pub fn apply(
     backup_dir: Option<&Path>,
     keep_backups: usize,
 ) -> std::io::Result<(BlockAction, usize)> {
-    let existing = if hosts_path.exists() {
-        read_best_effort(hosts_path)?
+    // hosts 可能是 GBK 等非 UTF-8 编码（中文 Windows 常见）：若走 lossy 解码，
+    // 其它行的非 ASCII 字节会被替换字符永久腐蚀。所以非 UTF-8 时先把每个字节
+    // 一对一映射成 U+0000..=U+00FF 的字符参与合并，写回时再映射成字节。
+    // 域名/IP 与标记全是 ASCII，合并的结构（行、空白、标记匹配）不受影响；
+    // 个别字节恰好是 U+0085/U+00A0 时 trim 判定可能有偏差，落在注释里无妨。
+    let raw: Vec<u8> = if hosts_path.exists() {
+        fs::read(hosts_path)?
     } else {
-        String::new()
+        Vec::new()
+    };
+    let (existing, byte_mapped) = match String::from_utf8(raw.clone()) {
+        Ok(text) => (text.strip_prefix('\u{feff}').unwrap_or(&text).to_string(), false),
+        Err(_) => (raw.iter().map(|&b| b as char).collect::<String>(), true),
     };
 
     // 备份（仅在内容确实要变时才写，避免每轮刷一堆备份）
@@ -84,10 +98,25 @@ pub fn apply(
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let backup = dir.join(format!("hosts.bak.{stamp}"));
-    let _ = fs::write(&backup, existing.as_bytes());
+    let _ = fs::write(&backup, &raw);
     prune_backups(&dir, keep_backups);
 
-    write_atomic(hosts_path, &outcome.content)?;
+    if byte_mapped {
+        // 映射回来：合并结果里的字符应全在 U+0000..=U+00FF；任何超界字符都按
+        // UTF-8 字节展开兜底（理论上只有我们写入的 ASCII 标记，不会发生）。
+        let mut bytes: Vec<u8> = Vec::with_capacity(outcome.content.len());
+        for c in outcome.content.chars() {
+            if let Ok(b) = u8::try_from(u32::from(c)) {
+                bytes.push(b);
+            } else {
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        write_atomic_bytes(hosts_path, &bytes)?;
+    } else {
+        write_atomic(hosts_path, &outcome.content)?;
+    }
     Ok((outcome.action, outcome.removed_foreign))
 }
 

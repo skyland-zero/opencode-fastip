@@ -12,9 +12,13 @@ use crate::providers::models::{self, GatewayModel};
 use crate::providers::settings::TargetSettings;
 
 /// `~/.config/opencode/opencode.json`（`XDG_CONFIG_HOME` 可覆盖）。
+/// 空字符串或相对路径的 XDG 按规范视为未设；`~` 开头展开成主目录。
 pub fn config_path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(super::expand_home)
         .unwrap_or_else(|| super::home_dir().join(".config"));
     base.join("opencode").join("opencode.json")
 }
@@ -44,16 +48,22 @@ pub fn plan(
     })?;
 
     // 新版本用 providers；旧版本用 provider。已有哪个就写哪个。
+    // 两个容器都存在但都不是对象时拒绝覆盖；都不存在时建 providers 并记账。
+    let mut touched = Vec::new();
     let key_name = if doc.get("providers").map(Value::is_object).unwrap_or(false) {
         "providers"
     } else if doc.get("provider").map(Value::is_object).unwrap_or(false) {
         "provider"
+    } else if doc.get("providers").is_some() || doc.get("provider").is_some() {
+        return Err(format!(
+            "{} 的 providers/provider 不是对象，拒绝覆盖",
+            path.display()
+        ));
     } else {
         doc["providers"] = json!({});
+        touched.push(Touched::new("/providers", None, Some(json!({}))));
         "providers"
     };
-
-    let mut touched = Vec::new();
 
     let pointer = format!("/{key_name}/{}", escape_token(provider));
     let before = get_pointer(&doc, &pointer).cloned();
@@ -61,26 +71,52 @@ pub fn plan(
     for m in &selected {
         models_map.insert(m.id.clone(), model_json(m));
     }
-    doc[key_name][provider] = json!({
+    let managed = json!({
         "name": "本地网关",
         "package": PACKAGE,
         "settings": {"baseURL": base, "apiKey": key},
         "models": models_map,
     });
-    touched.push(Touched {
-        pointer: pointer.clone(),
+    // 已有供应商对象时只覆盖我们管的键（含 settings 里的 baseURL/apiKey），
+    // 保留用户附加的其它键。
+    let merged = match get_pointer(&doc, &pointer) {
+        Some(Value::Object(existing)) => {
+            let mut m = existing.clone();
+            for (k2, v2) in managed.as_object().cloned().unwrap_or_default() {
+                if k2 == "settings" {
+                    let mut settings = match m.get("settings") {
+                        Some(Value::Object(s)) => s.clone(),
+                        _ => Map::new(),
+                    };
+                    if let Some(managed_settings) = v2.as_object() {
+                        for (sk, sv) in managed_settings {
+                            settings.insert(sk.clone(), sv.clone());
+                        }
+                    }
+                    m.insert("settings".into(), Value::Object(settings));
+                } else {
+                    m.insert(k2, v2);
+                }
+            }
+            Value::Object(m)
+        }
+        _ => managed,
+    };
+    doc[key_name][provider] = merged;
+    touched.push(Touched::new(
+        pointer.clone(),
         before,
-        after: get_pointer(&doc, &pointer).cloned(),
-    });
+        get_pointer(&doc, &pointer).cloned(),
+    ));
 
     if !default.is_empty() {
         let before = doc.get("model").cloned();
         doc["model"] = Value::String(format!("{provider}/{default}"));
-        touched.push(Touched {
-            pointer: "/model".into(),
+        touched.push(Touched::new(
+            "/model",
             before,
-            after: doc.get("model").cloned(),
-        });
+            doc.get("model").cloned(),
+        ));
     }
 
     let after_text = pretty(&doc);
@@ -100,7 +136,8 @@ pub fn inspect(path: &Path, provider: &str) -> (bool, usize) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return (false, 0);
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
         return (false, 0);
     };
     let pointer = format!("/providers/{}", escape_token(provider));

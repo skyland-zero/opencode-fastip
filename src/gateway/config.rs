@@ -176,8 +176,11 @@ impl ProxyConfig {
         if !self.available() {
             return false;
         }
-        if let Some(mode) = self.lookup(model, group) {
-            return mode == ProxyMode::Proxy;
+        // 按模型覆盖里写 `auto` 表示不覆盖，回落到作用域设置（与 UI 的循环语义一致）。
+        match self.lookup(model, group) {
+            Some(ProxyMode::Proxy) => return true,
+            Some(ProxyMode::Direct) => return false,
+            Some(ProxyMode::Auto) | None => {}
         }
         match self.limited_regions {
             ProxyMode::Proxy => true,
@@ -390,7 +393,21 @@ pub fn generate_key() -> String {
     use std::fmt::Write;
 
     let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes).expect("系统随机数不可用");
+    if getrandom::getrandom(&mut bytes).is_err() {
+        // 系统随机数不可用时兜底：时间 + pid + 地址的哈希扩散，避免 panic。
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        crate::log::now_ms().hash(&mut h);
+        std::process::id().hash(&mut h);
+        (&bytes as *const u8 as usize).hash(&mut h);
+        let mut x = h.finish();
+        for b in bytes.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x & 0xff) as u8;
+        }
+    }
     let mut out = String::with_capacity(3 + bytes.len() * 2);
     out.push_str("sk-");
     for b in bytes {
@@ -455,38 +472,50 @@ impl GatewayConfig {
     }
 
     /// 读配置；文件不存在时返回默认值并写出一份，便于用户直接改。
+    ///
+    /// 解析失败时先把原文件原样留一份 `.broken` 再回默认值；读失败（权限/占用）
+    /// 只回内存默认值、绝不覆盖原文件，避免暂时性 IO 错误把完好配置冲掉。
     pub fn load_or_create() -> Self {
         let p = Self::path();
         match std::fs::read_to_string(&p) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
                 log::warn!("gateway.json 解析失败（用默认值）: {e}");
+                let broken = p.with_extension("json.broken");
+                let _ = std::fs::copy(&p, &broken);
                 Self::default()
             }),
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let cfg = Self::default();
                 let _ = cfg.save();
                 cfg
             }
+            Err(e) => {
+                log::warn!("gateway.json 读取失败（用默认值、不覆盖原文件）: {e}");
+                Self::default()
+            }
         }
     }
 
+    /// 原子保存：写临时文件 + rename，崩溃不会留下半截 `gateway.json`。
     pub fn save(&self) -> std::io::Result<()> {
         let p = Self::path();
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(p, text)
+        hosts_core::write_atomic(&p, &text)
     }
 
     /// 校验并夹紧；返回被修正的字段。
     pub fn sanitize(&mut self) -> Vec<&'static str> {
         let mut fixed = Vec::new();
-        if self.listen.trim().is_empty() {
+        self.listen = self.listen.trim().to_string();
+        if self.listen.is_empty() {
             self.listen = DEFAULT_LISTEN.to_string();
             fixed.push("listen");
         }
-        if self.upstream_base.trim().is_empty() {
+        self.upstream_base = self.upstream_base.trim().to_string();
+        if self.upstream_base.is_empty() {
             self.upstream_base = DEFAULT_UPSTREAM.to_string();
             fixed.push("upstream_base");
         }
@@ -537,25 +566,31 @@ impl GatewayConfig {
                 .filter(|m| !m.is_empty() && seen.insert(m.clone()))
                 .collect()
         };
-        // 组的 id 与小写、去重
+        // 组的 id 先 slug 成规范形式（小写、标点变 `-`），再去重
         let mut seen = std::collections::BTreeSet::new();
         self.groups.retain_mut(|g| {
-            if g.id.trim().is_empty() {
+            g.id = GroupConfig::slug(&g.id);
+            if g.id.is_empty() {
                 g.id = GroupConfig::slug(&g.name);
             }
-            g.id = g.id.trim().to_ascii_lowercase();
             if g.name.trim().is_empty() {
                 g.name = g.id.clone();
             }
-            g.members.retain(|m| !m.trim().is_empty());
-            g.members.dedup();
+            // 成员去重保序（`dedup` 只去相邻重复，不够用）：先去空白再按集合去重。
+            let mut member_seen = std::collections::BTreeSet::new();
+            g.members = g
+                .members
+                .iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty() && member_seen.insert(m.clone()))
+                .collect();
+            let mut disabled_seen = std::collections::BTreeSet::new();
             g.disabled_members = g
                 .disabled_members
                 .iter()
                 .map(|m| m.trim().to_string())
-                .filter(|m| g.members.contains(m))
+                .filter(|m| g.members.contains(m) && disabled_seen.insert(m.clone()))
                 .collect();
-            g.disabled_members.dedup();
             if g.id.is_empty() || g.members.is_empty() || !seen.insert(g.id.clone()) {
                 return false;
             }

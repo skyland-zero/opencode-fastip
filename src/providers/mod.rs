@@ -67,12 +67,38 @@ impl Target {
     }
 }
 
-/// 用户主目录（Windows 用 `USERPROFILE`）。
+/// 用户主目录（Windows 用 `USERPROFILE`）。空字符串环境变量视为未设。
 pub fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `~` / `~/…` / `~\…` 展开到主目录；其余原样。
+pub fn expand_home(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s == "~" {
+        return home_dir();
+    }
+    for prefix in ["~/", "~\\"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return home_dir().join(rest);
+        }
+    }
+    path
+}
+
+/// 客户端里用的供应商名：与网关 `sanitize` 同口径（slug 化、空则默认）。
+/// 主进程从文件读到的网关配置未经 sanitize，这里统一归一化，避免计划/状态各用一种写法。
+pub fn normalized_provider(cfg: &GatewayConfig) -> String {
+    let slug = crate::gateway::config::GroupConfig::slug(cfg.provider.trim());
+    if slug.is_empty() {
+        crate::gateway::config::DEFAULT_PROVIDER.to_string()
+    } else {
+        slug
+    }
 }
 
 /// 客户端连网关的 base URL：`http://<listen>/v1`。
@@ -123,9 +149,10 @@ pub struct TargetStatus {
 }
 
 pub fn status(t: Target, cfg: &GatewayConfig) -> TargetStatus {
+    let provider = normalized_provider(cfg);
     let (present, count) = match t {
-        Target::Pi => pi::inspect(&pi::Paths::real(), &cfg.provider),
-        Target::Opencode => opencode::inspect(&opencode::config_path(), &cfg.provider),
+        Target::Pi => pi::inspect(&pi::Paths::real(), &provider),
+        Target::Opencode => opencode::inspect(&opencode::config_path(), &provider),
     };
     TargetStatus {
         target: t,
@@ -160,6 +187,11 @@ pub fn apply(
     all: &[GatewayModel],
     settings: &TargetSettings,
 ) -> Result<ApplyReport, String> {
+    // 统一用归一化后的供应商名：计划、meta 记录、状态查询三处必须用同一个值。
+    let provider = normalized_provider(cfg);
+    let mut cfg_owned = cfg.clone();
+    cfg_owned.provider = provider.clone();
+    let cfg = &cfg_owned;
     let edits = match t {
         Target::Pi => pi::plan(&pi::Paths::real(), cfg, all, settings)?,
         Target::Opencode => {
@@ -167,7 +199,7 @@ pub fn apply(
         }
     };
     let selected = models::selected(all, settings.models.as_deref());
-    let report = Journal::real().commit(t, &cfg.provider, selected.len(), edits)?;
+    let report = Journal::real().commit(t, &provider, selected.len(), edits)?;
     Ok(ApplyReport {
         written: report.written,
         models: selected.len(),

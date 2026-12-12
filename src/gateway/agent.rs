@@ -383,18 +383,32 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-/// 把未知产品名变成一个短的 &'static str（只在第一次见到时分配）。
+/// 把未知产品名变成一个短的 &'static str。
+///
+/// 泄漏是刻意的（要返回 &'static），所以必须缓存：同一个产品名只分配一次，
+/// 且缓存有上限——超限后新名字一律归「其他」，防止恶意/猎奇 UA 把进程内存吃光。
 fn leak_short(product: &str) -> &'static str {
-    let mut s: String = product.chars().take(24).collect();
-    if s.is_empty() {
-        return "其他";
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    const MAX_CACHED: usize = 256;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(name) = guard.get(product) {
+        return name;
     }
+    let mut s: String = product.chars().take(24).collect();
     // 只保留可打印字符
     s = s
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
         .collect();
-    Box::leak(s.into_boxed_str())
+    if s.is_empty() || guard.len() >= MAX_CACHED {
+        return "其他";
+    }
+    let leaked: &'static str = Box::leak(s.clone().into_boxed_str());
+    guard.insert(product.to_string(), leaked);
+    leaked
 }
 
 #[cfg(test)]

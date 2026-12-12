@@ -161,6 +161,10 @@ pub fn request(
     let mut sock = sock;
     let t_tls = Instant::now();
     while conn.is_handshaking() {
+        // 总预算：单次读写超时管不住「细水长流」式的慢速拖延，整轮探测要能收尾。
+        if t_start.elapsed() > timeout {
+            return Err(ProbeError::Io(format!("握手超时（>{}ms）", timeout.as_millis())));
+        }
         conn.complete_io(&mut sock)
             .map_err(|e| ProbeError::Io(format!("握手: {e}")))?;
     }
@@ -177,13 +181,20 @@ pub fn request(
 
     let mut raw = Vec::with_capacity(1024);
     let mut buf = [0u8; 1024];
-    let mut ttfb_ms = 0u32;
+    // 用 Option 而不是 0 哨兵：本地代理下首字节可能落在同一毫秒，0 会被误当未开始。
+    let mut ttfb_ms: Option<u32> = None;
     loop {
+        if t_start.elapsed() > timeout {
+            return Err(ProbeError::Io(format!(
+                "响应超时（>{}ms，未开始计 TTFB/读到一半）",
+                timeout.as_millis()
+            )));
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if ttfb_ms == 0 && n > 0 {
-                    ttfb_ms = t_start.elapsed().as_millis() as u32;
+                if ttfb_ms.is_none() && n > 0 {
+                    ttfb_ms = Some(t_start.elapsed().as_millis() as u32);
                 }
                 raw.extend_from_slice(&buf[..n]);
                 // trace 很小，够用就停；API 响应拿到首块也能读状态码
@@ -195,6 +206,7 @@ pub fn request(
             Err(e) => return Err(ProbeError::Io(format!("读响应: {e}"))),
         }
     }
+    let ttfb_ms = ttfb_ms.unwrap_or(0);
 
     let total_ms = t_start.elapsed().as_millis() as u32;
     let text = String::from_utf8_lossy(&raw);

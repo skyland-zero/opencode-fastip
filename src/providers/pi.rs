@@ -20,9 +20,11 @@ pub struct Paths {
 
 impl Paths {
     /// `PI_CODING_AGENT_DIR` 或 `~/.pi/agent`。
+    /// 空字符串环境变量视为未设（否则会写进当前目录的相对路径）；
+    /// `~` 开头展开成主目录。
     pub fn real() -> Self {
-        let dir = match std::env::var_os("PI_CODING_AGENT_DIR") {
-            Some(p) => PathBuf::from(p),
+        let dir = match std::env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
+            Some(p) => super::expand_home(PathBuf::from(p)),
             None => super::home_dir().join(".pi").join("agent"),
         };
         Self {
@@ -59,25 +61,45 @@ pub fn plan(
     let mut doc = parse_object(&models_before, &paths.models, || {
         json!({"$schema": "https://pi.dev/schemas/models.schema.json", "providers": {}})
     })?;
-    if !doc.get("providers").map(Value::is_object).unwrap_or(false) {
-        doc["providers"] = json!({});
+    // 容器不存在就建（并记账，撤销能删掉）；存在但不是对象就拒绝，绝不覆盖成 {}。
+    let mut touched: Vec<Touched> = Vec::new();
+    match doc.get("providers") {
+        None => {
+            doc["providers"] = json!({});
+            touched.push(Touched::new("/providers", None, Some(json!({}))));
+        }
+        Some(v) if v.is_object() => {}
+        Some(_) => {
+            return Err(format!(
+                "{} 的 providers 不是对象，拒绝覆盖",
+                paths.models.display()
+            ));
+        }
     }
 
     let pointer = format!("/providers/{}", escape_token(provider));
     let before = get_pointer(&doc, &pointer).cloned();
-    doc["providers"][provider] = json!({
+    let managed = json!({
         "name": "本地网关",
         "baseUrl": base,
         "api": "openai-completions",
         "apiKey": key,
         "models": selected.iter().map(model_json).collect::<Vec<_>>(),
     });
+    // 已有供应商对象时只覆盖我们管的键，保留用户自己加的附加键（headers 等）。
+    let merged = match get_pointer(&doc, &pointer) {
+        Some(Value::Object(existing)) => {
+            let mut m = existing.clone();
+            for (k2, v2) in managed.as_object().cloned().unwrap_or_default() {
+                m.insert(k2, v2);
+            }
+            Value::Object(m)
+        }
+        _ => managed,
+    };
+    doc["providers"][provider] = merged;
     let after = get_pointer(&doc, &pointer).cloned();
-    let touched = vec![Touched {
-        pointer,
-        before,
-        after,
-    }];
+    touched.push(Touched::new(pointer, before, after));
     if let Some(e) = edit(&paths.models, models_before, &doc, touched) {
         edits.push(e);
     }
@@ -95,28 +117,38 @@ pub fn plan(
             let ptr = format!("/{field}");
             let before = sdoc.get(field).cloned();
             sdoc[field] = Value::String(value);
-            touched.push(Touched {
-                pointer: ptr,
-                before,
-                after: sdoc.get(field).cloned(),
-            });
+            touched.push(Touched::new(ptr, before, sdoc.get(field).cloned()));
         }
     }
 
-    // scoped models 完全由网关决定：清掉原来的全部条目（包括其它供应商的），
-    // 只写本次勾选的网关路由组与模型；关掉开关时保持原样。
+    // scoped models：本网关的条目按本次勾选全量替换；其它供应商的条目原样保留
+    // （以前这里会把别人的模型一并清掉）。关掉开关时整个数组不动。
     if settings.scoped_models {
-        let next: Vec<Value> = selected
+        let before = sdoc.get("enabledModels").cloned();
+        let mut next: Vec<Value> = selected
             .iter()
             .map(|m| Value::String(format!("{provider}/{}", m.id)))
             .collect();
-        let before = sdoc.get("enabledModels").cloned();
+        if let Some(Value::Array(existing)) = &before {
+            for item in existing {
+                let foreign = match item.as_str() {
+                    Some(s) => match s.split_once('/') {
+                        Some((prefix, _)) => prefix != provider,
+                        None => true,
+                    },
+                    None => true,
+                };
+                if foreign && !next.iter().any(|v| v == item) {
+                    next.push(item.clone());
+                }
+            }
+        }
         sdoc["enabledModels"] = Value::Array(next);
-        touched.push(Touched {
-            pointer: "/enabledModels".into(),
+        touched.push(Touched::new(
+            "/enabledModels",
             before,
-            after: sdoc.get("enabledModels").cloned(),
-        });
+            sdoc.get("enabledModels").cloned(),
+        ));
     }
 
     if let Some(e) = edit(&paths.settings, settings_before, &sdoc, touched) {
@@ -131,7 +163,8 @@ pub fn inspect(paths: &Paths, provider: &str) -> (bool, usize) {
     let Ok(text) = std::fs::read_to_string(&paths.models) else {
         return (false, 0);
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let Ok(doc) = serde_json::from_str::<Value>(text) else {
         return (false, 0);
     };
     let Some(p) = get_pointer(&doc, &format!("/providers/{}", escape_token(provider))) else {
@@ -313,7 +346,11 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(enabled, ["laputa/group/free", "laputa/m1"]);
+        // 本网关条目全量替换；其它供应商（magpie/other）的条目保留。
+        assert_eq!(
+            enabled,
+            ["laputa/group/free", "laputa/m1", "magpie/auto/x", "other/y"]
+        );
 
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -360,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn foreign_and_stale_entries_are_cleared() {
+    fn stale_own_entries_cleared_foreign_kept() {
         let d = tmp("stale");
         let paths = Paths {
             models: d.join("models.json"),
@@ -374,7 +411,11 @@ mod tests {
         let all = vec![model("group/free", true)];
         let edits = plan(&paths, &gateway(), &all, &TargetSettings::default()).unwrap();
         let s: Value = serde_json::from_str(&edits[1].after_text).unwrap();
-        assert_eq!(s["enabledModels"], json!(["laputa/group/free"]));
+        // 自己的过期条目清掉，别家供应商的保留。
+        assert_eq!(
+            s["enabledModels"],
+            json!(["laputa/group/free", "keep/me"])
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

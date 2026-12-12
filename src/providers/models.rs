@@ -140,6 +140,16 @@ pub fn gateway_models(cfg: &GatewayConfig, catalog: &Catalog) -> Vec<GatewayMode
     let mut out: Vec<GatewayModel> = Vec::new();
 
     for g in cfg.groups.iter().filter(|g| g.enabled) {
+        // 同一供应商名下重复组 id 只写一份。
+        if out.iter().any(|m| m.id == format!("group/{}", g.id)) {
+            continue;
+        }
+        // 目录里一个成员都没有的组别写进客户端（会变成能选但一调就报错的模型，
+        // 甚至被设成默认模型）；接入页的选项列表（model_options）仍会列出它。
+        let resolved = group::resolve(g, catalog);
+        if resolved.iter().all(|id| catalog.get(id).is_none()) {
+            continue;
+        }
         out.push(group_model(g, catalog));
     }
 
@@ -271,16 +281,19 @@ mod tests {
     }
 
     #[test]
-    fn empty_group_is_still_listed() {
+    fn empty_group_hidden_from_gateway_but_listed_in_options() {
         let cfg = GatewayConfig {
             groups: vec![group("empty", &["missing*"])],
             ..Default::default()
         };
+        // 写进客户端的清单里没有它（一调就报错），但接入页选项里仍在、可勾选启用。
         let all = gateway_models(&cfg, &catalog());
-        let g = all.iter().find(|m| m.id == "group/empty").unwrap();
-        assert_eq!(g.context, 0);
-        assert!(!g.reasoning);
-        assert!(g.members().is_empty());
+        assert!(all.iter().all(|m| m.id != "group/empty"));
+        let opts = model_options(&cfg, &catalog());
+        let g = opts.iter().find(|o| o.id() == "group/empty").unwrap();
+        assert_eq!(g.model.context, 0);
+        assert!(!g.model.reasoning);
+        assert!(g.model.members().is_empty());
     }
 
     #[test]

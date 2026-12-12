@@ -139,6 +139,9 @@ pub fn App() -> impl IntoElement {
                 attrs
             })
             .default_size(nsh_core::geometry::size(px(640.0), px(480.0)))
+            // 默认在显示器中间打开：不设时引擎会继承隐藏 host 的原点 (0,0)，
+            // 窗口贴在屏幕角落。
+            .default_position(nsh_core::desktop::WindowPosition::Center)
             .open(move || s_open.win_open.get())
             .on_open_change(move |e: &OpenChange| {
                 if !e.open {

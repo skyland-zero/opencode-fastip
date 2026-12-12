@@ -163,6 +163,9 @@ pub struct Report {
     pub fine_ok: usize,
     /// 合格（机房允许 + TTFB/抖动达标）的样本，按综合分升序。
     pub samples: Vec<Sample>,
+    /// 精测成功但没过门槛（机房/延迟/抖动）的样本：当前绑定的 IP 若这一轮
+    /// 劣化到被过滤，它的观测值要靠这里回送给决策器，否则当前分数永远停在旧值。
+    pub observed: Vec<Sample>,
     /// 各机房出现次数。
     pub colo_histogram: Vec<(String, usize)>,
     /// 粗筛耗时。
@@ -328,18 +331,9 @@ pub fn run_with_progress(
             None => histogram.push((colo.clone(), 1)),
         }
 
-        // 机房过滤
-        if !cfg.colos.is_empty() && !cfg.colos.iter().any(|c| c.eq_ignore_ascii_case(&colo)) {
-            continue;
-        }
-        // 延迟 / 抖动门槛：用平滑后的 TTFB，不拿 TLS 握手代替首字节
-        if ema_ms > cfg.max_ttfb_ms || jitter_ms > cfg.max_jitter_ms {
-            continue;
-        }
-
-        report.samples.push(Sample {
+        let sample = Sample {
             ip: ip.to_string(),
-            colo,
+            colo: colo.clone(),
             tcp_ms,
             tls_ms,
             ttfb_ms,
@@ -350,7 +344,20 @@ pub fn run_with_progress(
             samples: same.len() as u8,
             api_ms: None,
             chat_ms: None,
-        });
+        };
+
+        // 机房过滤
+        if !cfg.colos.is_empty() && !cfg.colos.iter().any(|c| c.eq_ignore_ascii_case(&colo)) {
+            report.observed.push(sample);
+            continue;
+        }
+        // 延迟 / 抖动门槛：用平滑后的 TTFB，不拿 TLS 握手代替首字节
+        if ema_ms > cfg.max_ttfb_ms || jitter_ms > cfg.max_jitter_ms {
+            report.observed.push(sample);
+            continue;
+        }
+
+        report.samples.push(sample);
     }
 
     report.samples.sort_by_key(|s| (s.score_ms(), s.ema_ms));
