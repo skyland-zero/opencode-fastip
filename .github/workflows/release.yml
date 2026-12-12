@@ -116,15 +116,13 @@ jobs:
           $dirs[0] | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           Write-Host "ISCC: $(Join-Path $dirs[0] 'ISCC.exe')"
 
-      - name: Cache Cargo
-        uses: actions/cache@v4
+      # 缓存整个 target 编译产物（不只是 registry 下载）：冷构建要 28 分钟，
+      # 缓存命中后只重编变化的 crate，预期降到个位数分钟。
+      # rust-cache 的 key 含 rustc 版本与 Cargo.lock，锁文件变化时靠前缀恢复旧缓存。
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          workspaces: ". -> target"
 
       - name: Build installer
         shell: pwsh
