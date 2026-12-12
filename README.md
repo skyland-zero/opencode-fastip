@@ -108,21 +108,21 @@ cargo test --test real_chain -- --ignored --nocapture
 
 ```powershell
 # 先保证 Cargo.toml 与 nsh.json 的 version 一致
-git tag -a v0.2.0 -m "opencode-fastip 0.2.0"
-git push origin v0.2.0
+git tag -a v0.3.0 -m "opencode-fastip 0.3.0"
+git push origin v0.3.0
 ```
 
-也可以手动触发：`gh workflow run Release --ref v0.2.0`。
+也可以手动触发：`gh workflow run Release --ref v0.3.0`。
 
 私有仓库的 GitHub Actions 需要可用额度；额度不足时，用本地构建 + 手动发布：
 
 ```powershell
 .\scripts\package.ps1
-gh release create v0.2.0 `
+gh release create v0.3.0 `
   .nsh\out\opencode-fastip-setup.exe `
   .nsh\out\opencode-fastip.zip `
   .nsh\out\SHA256SUMS.txt `
-  --title "opencode-fastip v0.2.0" --generate-notes
+  --title "opencode-fastip v0.3.0" --generate-notes
 ```
 
 ## 项目状态
