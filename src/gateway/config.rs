@@ -24,7 +24,7 @@ pub enum Routing {
     Order,
     /// 免费的先用。
     Free,
-    /// 免费先用，其余按价格。
+    /// 只用免费模型（不免费的成员直接剔除），按价格排序。
     FreeCheap,
     /// 免费额度先用，最快过期的先（暂同 `free`）。
     Expiring,
@@ -67,7 +67,7 @@ impl Routing {
         match self {
             Self::Order => "按顺序",
             Self::Free => "免费优先",
-            Self::FreeCheap => "免费再比价",
+            Self::FreeCheap => "仅免费",
             Self::Expiring => "先过期的先用",
             Self::Cheap => "便宜优先",
             Self::Fast => "最快优先",

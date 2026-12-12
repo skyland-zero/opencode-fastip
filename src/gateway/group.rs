@@ -114,9 +114,13 @@ pub fn order(
             v.sort_by_key(|m| !free(m)); // 稳定：免费的先，其余保持原序
         }
         Routing::FreeCheap => {
+            // 这个分组只用免费模型：目录里已知的付费成员直接剔除，不拿来兜底。
+            // 查不到的未知成员保留并垫底（价格归 MAX 自然靠后），
+            // 好让后面的尝试拿到上游的明确报错，而不是在这里静默变成空组。
+            v.retain(|m| free(m) || catalog.get(m).is_none());
             v.sort_by(|a, b| {
-                (!free(a), price(a))
-                    .partial_cmp(&(!free(b), price(b)))
+                price(a)
+                    .partial_cmp(&price(b))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
         }
@@ -320,17 +324,27 @@ mod tests {
     }
 
     #[test]
-    fn free_cheap_prefers_free_then_price() {
+    fn free_cheap_keeps_only_free_models() {
         let c = catalog();
         let g = group(
             &["deepseek-v4-pro", "glm-5.3", "muse-ember-1.1-free"],
             Routing::FreeCheap,
         );
         let m = resolve(&g, &c);
-        assert_eq!(
-            order(&g, m, &c, 0),
-            ["muse-ember-1.1-free", "glm-5.3", "deepseek-v4-pro"]
+        // 不免费的直接剔除，不垫底兜底。
+        assert_eq!(order(&g, m, &c, 0), ["muse-ember-1.1-free"]);
+    }
+
+    #[test]
+    fn free_cheap_keeps_unknown_members_last() {
+        let c = catalog();
+        let g = group(
+            &["glm-5.3", "ghost-model", "muse-ember-1.1-free"],
+            Routing::FreeCheap,
         );
+        let m = resolve(&g, &c);
+        // 目录里没有的成员保留垫底，让上游报错能浮出来。
+        assert_eq!(order(&g, m, &c, 0), ["muse-ember-1.1-free", "ghost-model"]);
     }
 
     #[test]
