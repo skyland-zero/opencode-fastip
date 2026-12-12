@@ -26,13 +26,13 @@ pub const LOG_CAP: usize = 500;
 
 // ---------------------------------------------------------------- 视图枚举
 
-/// 顶部导航的六段视图。顺序按「网关优先」排：先配网关、再接入客户端，
+/// 顶部导航的六段视图。概览是首页放第一，之后网关优先（配网关、接入客户端），
 /// 优选（hosts 改写）退到后面且默认手动。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    Overview,
     Gateway,
     Providers,
-    Overview,
     Ip,
     Logs,
     Settings,
@@ -40,9 +40,9 @@ pub enum Tab {
 
 impl Tab {
     pub const ALL: [Self; 6] = [
+        Self::Overview,
         Self::Gateway,
         Self::Providers,
-        Self::Overview,
         Self::Ip,
         Self::Logs,
         Self::Settings,
@@ -480,7 +480,7 @@ impl AppState {
         let provider_status = providers::status_all(&gateway);
 
         let s = Self {
-            tab: signal(Tab::Gateway),
+            tab: signal(Tab::Overview),
             phase: signal(Phase::Idle),
             current: signal(current),
             candidates: signal(Vec::new()),
@@ -2084,7 +2084,7 @@ mod tests {
     #[test]
     fn tab_labels() {
         let labels: Vec<_> = Tab::ALL.iter().map(|t| t.label()).collect();
-        // 网关优先顺序（见 D35）
-        assert_eq!(labels, vec!["网关", "接入", "概览", "优选", "日志", "设置"]);
+        // 概览是首页放第一，其后网关优先（见 D35）
+        assert_eq!(labels, vec!["概览", "网关", "接入", "优选", "日志", "设置"]);
     }
 }
