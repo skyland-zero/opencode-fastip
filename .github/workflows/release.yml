@@ -151,7 +151,9 @@ jobs:
             .nsh/out/SHA256SUMS.txt
           if-no-files-found: error
 
+      # 手动触发（workflow_dispatch）只构建不发布：没有这层护栏会拿分支名当 tag 建 Release。
       - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
